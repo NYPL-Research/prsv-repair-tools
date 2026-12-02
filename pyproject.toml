@@ -56,6 +56,7 @@ move_dd_collection = 'repair_tools.move_dd_collection:main'
 join_audio = 'repair_tools.join_audio:main'
 flatten_er = 'repair_tools.flatten_er:main'
 rename_sc = 'repair_tools.rename_sc:main'
+update_mfrags = 'repair_tools.update_mfrags:main'
 
 
 [build-system]
