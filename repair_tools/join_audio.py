@@ -4,7 +4,7 @@
 # ***** PCM_24 is default for outliers, retains all bits (saw bit loss in previous versions without forcing PCM type)
 # 3. audio is decoded into 32 bit float (keeping source sampling rate)
 # 3a. soundfile for wav/flac, ffmpeg for mp4 (lossy vs. not)
-# 4. audio floats are compared across max 30s window (slices raw channels before mono average to save RAM)
+# 4. audio floats are compared across progressive search windows (30s -> 60s -> 90s -> 120s, capped at half the shorter part's duration)
 # 4a. NCC: scipy.correlate uses correlation score to test every sample from p1 against p2
 # ---- r(t) = [(p1 wave height)*(p2 wave height)/(total energy or volume)]
 # ---- r(t) > 0.60 [min_corr], acoustic overlap of t samples, if near 0, files more closely cut
@@ -17,7 +17,7 @@
 # 6. joined parts saved as 24-bit (force PCM_24 to avoid 16-bit default in soundfile; format="RF64" for large WAVs); joined array cleared from RAM
 # 7. Validation has 3 tests (uses soundfile frame-seeking for wav/flac to avoid reloading multi-GB files into RAM):
 # 7a. (1) total length of the stitched file == [sum(all parts) - crossfaded dupe samples]
-# ---- WAV/FLAC: must be exact (verified via file header frames
+# ---- WAV/FLAC: must be exact (verified via file header frames)
 # ---- MP4: up to 4096 padding samples allowed (could be AAC encoder delay)
 # 7b. (2) SNR: audio before and after crossfade should be the same (999.0 == identical, same as 0 difference for error/distortion)
 # ---- evaluated on first 5s of p01 and last 5s of final part via seek
@@ -279,7 +279,7 @@ def save_audio(output_path, audio_data, sr, subtype="PCM_24"):
         sf.write(str(out_obj), audio_data, sr, subtype=subtype, format=fmt)
 
 
-def find_part_overlap(audio1, audio2, sr, max_search_sec=30.0, min_corr=0.60):
+def _search_overlap_window(audio1, audio2, sr, max_search_sec=30.0, min_corr=0.60):
     # standard NCC with GCC-PHAT fallback.
     search_samples = int(max_search_sec * sr)
 
@@ -287,11 +287,8 @@ def find_part_overlap(audio1, audio2, sr, max_search_sec=30.0, min_corr=0.60):
     tail1_raw = audio1[-min(len(audio1), search_samples):]
     head2_raw = audio2[:min(len(audio2), search_samples)]
 
-    m1 = np.mean(tail1_raw, axis=1)
-    m2 = np.mean(head2_raw, axis=1)
-
-    tail1 = m1
-    head2 = m2
+    tail1 = np.mean(tail1_raw, axis=1)
+    head2 = np.mean(head2_raw, axis=1)
 
     t1_norm = tail1 - np.mean(tail1)
     h2_norm = head2 - np.mean(head2)
@@ -342,7 +339,7 @@ def find_part_overlap(audio1, audio2, sr, max_search_sec=30.0, min_corr=0.60):
 
         phat_corr = np.fft.irfft(cross_spectrum / mag, n=n)
 
-        # valid positive overlap range corresponds to indices [1, len(t1_norm)]
+        # valid positive overlap range corresponds to indices [0, len(t1_norm) - 1]
         valid_phat = phat_corr[:len(t1_norm)]
         phat_lag = int(np.argmax(valid_phat))
         # make sure the expected overlap is not longer than the file
@@ -375,6 +372,36 @@ def find_part_overlap(audio1, audio2, sr, max_search_sec=30.0, min_corr=0.60):
         confidence,
         gain_ratio,
     )
+
+
+def find_part_overlap(audio1, audio2, sr, search_windows=(30.0, 60.0, 90.0, 120.0), min_corr=0.60,):
+    max_logical_sec = 0.5 * min(len(audio1), len(audio2)) / sr
+    best_conf = 0.0
+    best_gain = 1.0
+    last_window = search_windows[0]
+
+    for idx, window_sec in enumerate(search_windows):
+        if idx > 0 and window_sec > max_logical_sec:
+            break
+
+        last_window = window_sec
+        overlap_samples, confidence, gain_ratio = _search_overlap_window(
+            audio1, audio2, sr, max_search_sec=window_sec, min_corr=min_corr
+        )
+        if overlap_samples > 0:
+            return overlap_samples, confidence, gain_ratio, window_sec
+
+        if confidence > best_conf:
+            best_conf = confidence
+            best_gain = gain_ratio
+
+        if idx + 1 < len(search_windows) and search_windows[idx + 1] <= max_logical_sec:
+            logger.info(
+                f"    No overlap found within {window_sec:.0f}s window (Conf: {confidence:.3f}); "
+                f"expanding search to {search_windows[idx + 1]:.0f}s..."
+            )
+
+    return 0, best_conf, best_gain, last_window
 
 
 def stitch_parts(audio1, audio2, overlap_samples, sr, crossfade_sec=0.1, gain_ratio=1.0, match_gain=True):
@@ -472,7 +499,7 @@ def validate_stitched_output(part_files, stitched_path, overlaps_samples, sr):
         total_overlap = sum(overlaps_samples)
         expected_samples = total_part_samples - total_overlap
         sample_diff = abs(stitched_len - expected_samples)
-        # lossy container packing can introducec 1024-2048 delay/padding frames
+        # lossy container packing can introduce 1024-2048 delay/padding frames
         duration_passed = sample_diff <= 4096
         # signal fidelity check
         head_len = min(len(parts_mono[0]) - (overlaps_samples[0] if overlaps_samples else 0), int(5 * sr))
@@ -552,7 +579,7 @@ def validate_stitched_output(part_files, stitched_path, overlaps_samples, sr):
         expected_samples = total_part_samples - sum(overlaps_samples)
         sample_diff = abs(stitched_len - expected_samples)
 
-        # snr head (firstt 5 seconds)
+        # snr head (first 5 seconds)
         with sf.SoundFile(str(part_files[0])) as p1_f:
             head_len = min(part_lengths[0] - (overlaps_samples[0] if overlaps_samples else 0), int(5 * sr))
             head_ref = read_window_mono(p1_f, 0, head_len)
@@ -967,7 +994,7 @@ def process_bag(
         for i in range(len(files) - 1):
             next_file = files[i + 1]
             next_audio, _ = audio_to_float(next_file, target_sr=sr)
-            overlap, conf, gain_ratio = find_part_overlap(
+            overlap, conf, gain_ratio, used_window = find_part_overlap(
                 current_audio, next_audio, sr, min_corr=min_corr
             )
 
@@ -976,9 +1003,15 @@ def process_bag(
             overlap_sec_str = f"{overlap / sr:.4f} s"
 
             if overlap > 0:
-                logger.info(f"  -> Join p{i+1:02d} -> p{i+2:02d}: Overlap {overlap} samples ({overlap_sec_str}), Conf: {conf:.3f}, Gain: {gain_str}")
+                logger.info(
+                    f"  -> Join p{i+1:02d} -> p{i+2:02d}: Overlap {overlap} samples ({overlap_sec_str}), "
+                    f"Conf: {conf:.3f}, Gain: {gain_str} [window: {used_window:.0f}s]"
+                )
             else:
-                logger.info(f"  -> Join p{i+1:02d} -> p{i+2:02d}: Hard Cut (No overlap), Conf: {conf:.3f}")
+                logger.info(
+                    f"  -> Join p{i+1:02d} -> p{i+2:02d}: Hard Cut (No overlap found up to {used_window:.0f}s), "
+                    f"Conf: {conf:.3f}"
+                )
 
             if seam_report_path is not None:
                 pending_seam_rows.append({
