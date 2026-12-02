@@ -88,6 +88,11 @@ def parse_args():
         action="store_true",
         help="Modify symlink target paths starting with /source/repo/ to start with /Volumes/repo/ instead."
     )
+    parser.add_argument(
+        "--bdami",
+        action="store_true",
+        help="Process born-digital AMI bags by skipping the AMI name check."
+    )
 
     return parser.parse_args()
 
@@ -96,6 +101,10 @@ def parse_args():
 DEFAULT_INDEX_PATH = Path.home() / "Documents/s3_index.json"
 NUM_CPU_THREADS = os.cpu_count() or 4
 NUM_DOWNLOAD_THREADS = 8
+VALID_EXTENSIONS = {
+    '.mkv', '.mov', '.dv', '.flac', '.wav', '.iso',
+    '.MKV', '.MOV', '.DV', '.FLAC', '.WAV', '.ISO'
+}
 
 ################# 
 
@@ -363,13 +372,20 @@ def main():
                 logging.warning(f"Skipping empty directory: {resolved_directory}")
                 continue
             
-            if dir_pattern.match(resolved_directory.name):
+            is_single_package = (
+                (resolved_directory / 'data').is_dir() if args.bdami
+                else bool(dir_pattern.match(resolved_directory.name))
+            )
+
+            if is_single_package:
                 pkg_paths.append(resolved_directory)
             else:
                 pkg_paths.extend([
                     resolve_path(sub_d, args.fix_sympath) 
                     for sub_d in resolved_directory.iterdir() 
-                    if sub_d.is_dir() and dir_pattern.match(sub_d.name) and any(sub_d.iterdir())
+                    if sub_d.is_dir() 
+                    and (not sub_d.name.startswith(('.', '_')) if args.bdami else dir_pattern.match(sub_d.name))
+                    and any(sub_d.iterdir())
                 ])
 
     else:
@@ -423,13 +439,13 @@ def main():
             pm_files = find_package_files(
                 pkg, 
                 folders=['EditMasters'], 
-                valid_exts={'.mkv', '.mov', '.dv', '.flac', '.wav', '.iso'}
+                valid_exts=VALID_EXTENSIONS
             )
         else:
             pm_files = find_package_files(
                 pkg, 
                 folders=['PreservationMasters'], 
-                valid_exts={'.mkv', '.mov', '.dv', '.flac', '.wav', '.iso'}
+                valid_exts=VALID_EXTENSIONS
             )
         stats['pm_found'] += len(pm_files)
 
@@ -570,10 +586,12 @@ def main():
     for pkg in pkg_paths:
         if pkg in successful_pkgs_to_move:
             continue
+        em_folder = Path(pkg / "data" / "EditMasters")
+        target_folders = ['EditMasters'] if em_folder.exists() else ['PreservationMasters']
         pm_files = find_package_files(
             pkg, 
-            folders=['PreservationMasters'], 
-            valid_exts={'.mkv', '.mov', '.dv', '.flac', '.wav', '.iso'}
+            folders=target_folders, 
+            valid_exts=VALID_EXTENSIONS
         )
         if any(f.suffix.lower() == '.iso' for f in pm_files):
             iso_packages_to_move.append(pkg)
@@ -599,7 +617,15 @@ def main():
     print_summary(stats, package_status)
     
     if args.directory:
-        source_dirs = set(resolve_path(d, args.fix_sympath).parent if dir_pattern.match(d.name) else resolve_path(d, args.fix_sympath) for d in args.directory)
+        source_dirs = set(
+            resolve_path(d, args.fix_sympath).parent 
+            if (
+                (resolve_path(d, args.fix_sympath) / 'data').is_dir() if args.bdami 
+                else dir_pattern.match(d.name)
+            )
+            else resolve_path(d, args.fix_sympath) 
+            for d in args.directory
+        )
     elif args.package:
         source_dirs = set(resolve_path(p, args.fix_sympath).parent for p in args.package)
     else:
@@ -617,9 +643,6 @@ def main():
                         logging.info(f"Empty source directory removed: {s_dir.name}")
                     except Exception as e:
                         logging.error(f"Failed to remove empty source directory {s_dir.name}: {e}")
-                    
-                
-
 
 if __name__ == "__main__":
     main()
