@@ -280,7 +280,7 @@ def save_audio(output_path, audio_data, sr, subtype="PCM_24"):
 
 
 def find_part_overlap(audio1, audio2, sr, max_search_sec=30.0, min_corr=0.60):
-# standard NCC with GCC-PHAT fallback.
+    # standard NCC with GCC-PHAT fallback.
     search_samples = int(max_search_sec * sr)
 
     # slice raw channels first to avoid memory issues
@@ -872,7 +872,7 @@ def generate_audit_table(
 
 SEAM_REPORT_FIELDS = [
     "package", "output_file", "location", "boundary",
-    "overlap_samples", "overlap_sec", "confidence", "gain_db",
+    "overlap_samples", "overlap_sec", "confidence", "gain_db", "process_time",
 ]
 
 
@@ -897,9 +897,11 @@ def process_bag(
     dry_run=False,
     seam_report_path=None,
 ):
+    start_time = datetime.datetime.now()
     pkg_dir = Path(package_path)
     part_files = find_part_files(pkg_dir, include_service_copies=include_service_copies)
     results = []
+    pending_seam_rows = []
 
     if not part_files:
         logger.info(f"Skipping {pkg_dir.name}: No matching EditMasters or ServiceCopies parts found.")
@@ -979,7 +981,7 @@ def process_bag(
                 logger.info(f"  -> Join p{i+1:02d} -> p{i+2:02d}: Hard Cut (No overlap), Conf: {conf:.3f}")
 
             if seam_report_path is not None:
-                append_seam_report_row(seam_report_path, {
+                pending_seam_rows.append({
                     "package": pkg_dir.name,
                     "output_file": output_file.name,
                     "location": location,
@@ -1093,6 +1095,14 @@ def process_bag(
                 else:
                     logger.info(f"Merging {len(part_jsons)} part JSON files -> {target_json.name}")
                     merge_jsons(part_jsons, joined_media_path=output_file, output_json_path=target_json)
+
+    end_time = datetime.datetime.now()
+    elapsed_sec = (end_time - start_time).total_seconds()
+
+    if seam_report_path is not None and pending_seam_rows:
+        for row in pending_seam_rows:
+            row["process_time"] = f"{elapsed_sec:.3f}"
+            append_seam_report_row(seam_report_path, row)
 
     return results
 
