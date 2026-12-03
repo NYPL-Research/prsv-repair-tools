@@ -4,7 +4,7 @@
 # ***** PCM_24 is default for outliers, retains all bits (saw bit loss in previous versions without forcing PCM type)
 # 3. audio is decoded into 32 bit float (keeping source sampling rate)
 # 3a. soundfile for wav/flac, ffmpeg for mp4 (lossy vs. not)
-# 4. audio floats are compared across max 30s window (slices raw channels before mono average to save RAM)
+# 4. audio floats are compared across max 90s window (slices raw channels before mono average to save RAM)
 # 4a. NCC: scipy.correlate uses correlation score to test every sample from p1 against p2
 # ---- r(t) = [(p1 wave height)*(p2 wave height)/(total energy or volume)]
 # ---- r(t) > 0.60 [min_corr], acoustic overlap of t samples, if near 0, files more closely cut
@@ -17,7 +17,7 @@
 # 6. joined parts saved as 24-bit (force PCM_24 to avoid 16-bit default in soundfile; format="RF64" for large WAVs); joined array cleared from RAM
 # 7. Validation has 3 tests (uses soundfile frame-seeking for wav/flac to avoid reloading multi-GB files into RAM):
 # 7a. (1) total length of the stitched file == [sum(all parts) - crossfaded dupe samples]
-# ---- WAV/FLAC: must be exact (verified via file header frames
+# ---- WAV/FLAC: must be exact (verified via file header frames)
 # ---- MP4: up to 4096 padding samples allowed (could be AAC encoder delay)
 # 7b. (2) SNR: audio before and after crossfade should be the same (999.0 == identical, same as 0 difference for error/distortion)
 # ---- evaluated on first 5s of p01 and last 5s of final part via seek
@@ -279,7 +279,7 @@ def save_audio(output_path, audio_data, sr, subtype="PCM_24"):
         sf.write(str(out_obj), audio_data, sr, subtype=subtype, format=fmt)
 
 
-def find_part_overlap(audio1, audio2, sr, max_search_sec=30.0, min_corr=0.60):
+def find_part_overlap(audio1, audio2, sr, max_search_sec=90.0, min_corr=0.60):
     # standard NCC with GCC-PHAT fallback.
     search_samples = int(max_search_sec * sr)
 
@@ -472,7 +472,7 @@ def validate_stitched_output(part_files, stitched_path, overlaps_samples, sr):
         total_overlap = sum(overlaps_samples)
         expected_samples = total_part_samples - total_overlap
         sample_diff = abs(stitched_len - expected_samples)
-        # lossy container packing can introducec 1024-2048 delay/padding frames
+        # lossy container packing can introduce 1024-2048 delay/padding frames
         duration_passed = sample_diff <= 4096
         # signal fidelity check
         head_len = min(len(parts_mono[0]) - (overlaps_samples[0] if overlaps_samples else 0), int(5 * sr))
@@ -552,7 +552,7 @@ def validate_stitched_output(part_files, stitched_path, overlaps_samples, sr):
         expected_samples = total_part_samples - sum(overlaps_samples)
         sample_diff = abs(stitched_len - expected_samples)
 
-        # snr head (firstt 5 seconds)
+        # snr head (first 5 seconds)
         with sf.SoundFile(str(part_files[0])) as p1_f:
             head_len = min(part_lengths[0] - (overlaps_samples[0] if overlaps_samples else 0), int(5 * sr))
             head_ref = read_window_mono(p1_f, 0, head_len)
