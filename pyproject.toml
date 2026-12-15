@@ -22,7 +22,7 @@ soundfile = "^0.14.0"
 scipy = "^1.18.1"
 
 [tool.poetry.group.dev.dependencies]
-pytest = "^8.4.1"
+pytest = ">=8.4.1,<10.0.0"
 pytest-mock = "^3.14.1"
 setuptools = "^80.1.0"
 
