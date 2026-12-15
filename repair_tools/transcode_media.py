@@ -17,14 +17,11 @@ import re
 import os
 import sys
 import hashlib
-import tempfile
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from tqdm import tqdm
 from repair_tools.utils.cli import Parser
-import filecmp
 from repair_tools.utils.file_utils import find_package_files
-import repair_tools.verify_transcode as vt
 
 # logging handler to play nice with tqdm
 class TqdmLoggingHandler(logging.Handler):
@@ -165,14 +162,67 @@ def transcode_single_file(input_file: Path, output_file: Path, config: dict) -> 
         logger.error(f"Could not run {command[0]} for {input_file.name}: {e}")
         return False
 
+def stream_types(file_path: Path) -> set:
+    """Codec types present in the file, e.g. {'audio', 'video'}."""
+    cmd = ['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', str(file_path)]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
+def decoded_audio_md5(file_path: Path) -> str:
+    """MD5 of all decoded audio, as 32-bit PCM so no bits are dropped."""
+    cmd = [
+        'ffmpeg', '-nostdin', '-v', 'error', '-i', str(file_path),
+        '-map', '0:a', '-c:a', 'pcm_s32le', '-f', 'md5', '-',
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
+    return result.stdout.strip()
+
+def video_frame_hashes(file_path: Path) -> list:
+    """Per-frame MD5s of the decoded video streams (no timestamps, which depend on the container)."""
+    cmd = [
+        'ffmpeg', '-nostdin', '-v', 'error', '-i', str(file_path),
+        '-map', '0:v', '-f', 'framemd5', '-',
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
+    return [
+        (line.split(",")[0].strip(), line.rsplit(",", 1)[-1].strip())  # (stream index, frame hash)
+        for line in result.stdout.splitlines()
+        if line and not line.startswith("#")
+    ]
+
 def verify_lossless(input_file: Path, output_file: Path) -> bool:
-    """Verifies lossless integrity between source and output using framemd5."""
+    """Verifies lossless integrity between source and output.
+
+    Audio is compared as one MD5 over the whole decoded stream; video as
+    per-frame MD5s. framemd5 over all streams can't be used for audio:
+    it hashes each packet, and WAV/MOV PCM and FLAC split the same audio
+    into different packet sizes, so it never matches.
+    """
     logger.info(f"Validating lossless integrity for {output_file.name}...")
-    
-    with tempfile.TemporaryDirectory(prefix="transcode_media_") as tmp:
-        src_fmd5 = vt.generate_framemd5(input_file, Path(tmp) / "src")
-        dst_fmd5 = vt.generate_framemd5(output_file, Path(tmp) / "dst")
-        return filecmp.cmp(src_fmd5, dst_fmd5, shallow=False)
+
+    # (an optional -map that matches nothing makes ffmpeg fall back to its
+    # default streams, so map only the types each file really has)
+    src_types, dst_types = stream_types(input_file), stream_types(output_file)
+    src_types &= {"audio", "video"}
+    if not src_types:
+        logger.error(f"No audio or video stream in {input_file.name}; can't verify")
+        return False
+    if src_types != dst_types & {"audio", "video"}:
+        logger.error(f"Stream types differ: {input_file.name} {sorted(src_types)} vs {output_file.name} {sorted(dst_types)}")
+        return False
+
+    if "audio" in src_types:
+        src_audio, dst_audio = decoded_audio_md5(input_file), decoded_audio_md5(output_file)
+        if not src_audio or src_audio != dst_audio:
+            logger.error(f"Decoded audio differs: {input_file.name} {src_audio} vs {output_file.name} {dst_audio}")
+            return False
+
+    if "video" in src_types:
+        src_video, dst_video = video_frame_hashes(input_file), video_frame_hashes(output_file)
+        if not src_video or src_video != dst_video:
+            logger.error(f"Video frames differ between {input_file.name} and {output_file.name}")
+            return False
+    return True
 
 def process_file_worker(input_file: Path, config: dict, manifest_data: dict) -> tuple[Path, bool]:
     output_file = input_file.with_suffix(config['output_ext'])
