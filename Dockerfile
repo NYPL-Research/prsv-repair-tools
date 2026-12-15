@@ -4,7 +4,7 @@
 
 # ---- build stage: resolve deps from poetry.lock ----
 FROM python:3.12.8-slim-bookworm AS build
-ENV POETRY_VERSION=1.8.5 \
+ENV POETRY_VERSION=2.5.1 \
     POETRY_NO_INTERACTION=1 \
     POETRY_VIRTUALENVS_IN_PROJECT=true
 RUN pip install --no-cache-dir "poetry==$POETRY_VERSION"
