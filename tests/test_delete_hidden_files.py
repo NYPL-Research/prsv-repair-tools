@@ -81,3 +81,40 @@ def test_package_has_hidden_file_permission_denied(good_package: Path, caplog, m
     assert any("Could not remove macOS metadata file" in record.message for record in caplog.records)
 
 
+
+
+def test_dry_run_removes_nothing(good_package: Path):
+    hidden_file = good_package / "data" / ".DS_Store"
+    hidden_file.touch()
+
+    failures = dh_files.get_hidden_files(good_package, dry_run=True)
+
+    assert failures == 0
+    assert hidden_file.exists()
+
+
+def test_macos_system_folder_removed_with_contents(good_package: Path):
+    spotlight = good_package / ".Spotlight-V100" / "Store-V2"
+    spotlight.mkdir(parents=True)
+    (spotlight / "index").write_bytes(b"x")
+
+    assert dh_files.get_hidden_files(good_package) == 0
+    assert not (good_package / ".Spotlight-V100").exists()
+
+
+def test_hidden_folder_with_ordinary_files_is_kept_and_reported(good_package: Path):
+    hidden_folder = good_package / "data" / ".keep"
+    hidden_folder.mkdir()
+    real_file = hidden_folder / "real.txt"
+    real_file.write_text("content")
+
+    assert dh_files.get_hidden_files(good_package) == 1
+    assert real_file.exists()
+
+
+def test_main_exits_nonzero_when_something_is_left(good_package: Path, monkeypatch):
+    (good_package / "data" / ".keep").mkdir()
+    (good_package / "data" / ".keep" / "real.txt").write_text("content")
+    monkeypatch.setattr("sys.argv", ["delete_hidden_files", "--directory", str(good_package)])
+
+    assert dh_files.main() == 1
