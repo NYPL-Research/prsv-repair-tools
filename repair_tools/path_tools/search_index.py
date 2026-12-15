@@ -1,9 +1,15 @@
+"""Search a directory_indexer JSON index for names containing a term.
+
+Exit codes: 0 search ran (with or without matches), 1 the index could not
+be read, 2 bad arguments.
+"""
 import json
+import sys
 import argparse
 from pathlib import Path
 
 def parse_args():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 
     parser.add_argument(
         "--index",
@@ -48,7 +54,7 @@ def search_tree_for_key(json_obj, query, current_path=None):
     
     return found_paths
 
-def main():
+def main() -> int:
     args = parse_args()
 
     index_file = args.index
@@ -69,14 +75,14 @@ def main():
         with open(index_file, 'r', encoding='utf-8') as f:
             index_data = json.load(f)
     except FileNotFoundError:
-        print(f"ERROR: Index file not found at '{index_file}'")
-        return
+        print(f"ERROR: Index file not found at '{index_file}'", file=sys.stderr)
+        return 1
     except json.JSONDecodeError:
-        print(f"ERROR: Could not decode JSON from '{index_file}'")
-        return
+        print(f"ERROR: Could not decode JSON from '{index_file}'", file=sys.stderr)
+        return 1
     except Exception as e:
-        print(f"ERROR occurred while reading the file: {e}")
-        return
+        print(f"ERROR occurred while reading the file: {e}", file=sys.stderr)
+        return 1
 
     results = search_tree_for_key(index_data, search_term)
 
@@ -92,8 +98,9 @@ def main():
                 print(path)
     else:
         print(f"No matches found for '{search_term}'.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
 
