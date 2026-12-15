@@ -97,3 +97,23 @@ With several sequences, the worst outcome sets the exit code (1, then 4, then 3)
 
 - Joins are written to a hidden `.<name>.partial.<ext>` file and renamed into place only after validation, so an interrupted run never leaves a file that looks finished.
 - A sequence whose joined file (or `_QCFAIL` file) already exists is not re-joined. To retry a `_QCFAIL`, review it and delete it.
+
+## Batch runs on the VM
+
+`scripts/join-audio-batch.sh` finds every package (the folder holding a bag's `data/` folder) under the storage mount that contains `pNN` part files outside `PreservationMasters`, and runs `join_audio` on each in its own container (no network, read-only filesystem, no Linux capabilities).
+
+```bash
+sudo mkdir -p /var/log/repair-tools/join-audio && sudo chown "$USER" /var/log/repair-tools/join-audio   # once
+scripts/join-audio-batch.sh --mount /mnt/storage --dry-run                # list packages
+scripts/join-audio-batch.sh --mount /mnt/storage --jobs 3                 # run
+scripts/join-audio-batch.sh --mount /mnt/storage --scan coll --merge-json # one subfolder, merge JSON
+scripts/join-audio-batch.sh --mount /mnt/storage --detect-only            # overlaps only, write nothing
+scripts/join-audio-batch.sh --mount /mnt/storage -- --min-corr 0.8        # pass other join_audio options
+```
+
+- Refuses to run if `--mount` is not a mount point, or if the container cannot write there.
+- Only one run at a time (lock file in `/run/lock`).
+- Safe to re-run after a failure or interruption: joined sequences are skipped.
+- Nothing is dropped silently: part files outside a package are recorded as `not_in_package`, and a container that exits without reporting every sequence is recorded as `container_failed`.
+- Each run writes `/var/log/repair-tools/join-audio/<timestamp>/` with `run.info`, `results.jsonl`, `failures.jsonl`, and stderr for any package that failed. Each package also keeps its `*_joinaudiolog_*.log` audit table next to the joined files.
+- Exit code: 0 if every sequence joined or skipped, 1 if any failed, 2 bad options, 3 pre-flight failure.
