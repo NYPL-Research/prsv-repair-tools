@@ -16,9 +16,10 @@ RUN poetry install --only main
 
 # ---- runtime stage ----
 FROM python:3.12.8-slim-bookworm
-# ffmpeg/ffprobe: join_audio reads and writes MP4 service copies through them
+# ffmpeg/ffprobe: join_audio and other media tools read and write through them
+# rsync: move_dd_collection copies bags with it
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg rsync \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app /app
 ENV PATH="/app/.venv/bin:$PATH" \
