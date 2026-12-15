@@ -36,6 +36,8 @@ import datetime
 import logging
 import re
 import json
+import os
+import signal
 import subprocess
 from pathlib import Path
 
@@ -870,6 +872,20 @@ def generate_audit_table(
     return "\n".join(lines)
 
 
+def partial_path_for(output_file):
+    """Hidden temp name next to the output; keeps the extension so soundfile/ffmpeg pick the format."""
+    return output_file.with_name(f".{output_file.stem}.partial{output_file.suffix}")
+
+
+def qcfail_path_for(output_file):
+    return output_file.with_name(f"{output_file.stem}_QCFAIL{output_file.suffix}")
+
+
+def exit_on_sigterm(signum, frame):
+    # docker stop sends SIGTERM; raising lets the finally blocks remove partial files
+    raise SystemExit(128 + signum)
+
+
 SEAM_REPORT_FIELDS = [
     "package", "output_file", "location", "boundary",
     "overlap_samples", "overlap_sec", "confidence", "gain_db", "process_time",
@@ -1022,25 +1038,30 @@ def process_bag(
             logger.info(f"[DRY RUN] Detected {len(files) - 1} seam(s) for {output_file.name}; no output written.")
             continue
 
-        # 4. save output
-        save_audio(output_file, current_audio, sr, subtype=native_subtype)
-        logger.info(f"Successfully saved joined file: {output_file.name}")
+        # 4. save output to a hidden partial file; it only gets a final name
+        # once validation has run, so an interrupted join never leaves a
+        # file that looks finished
+        partial_file = partial_path_for(output_file)
+        try:
+            save_audio(partial_file, current_audio, sr, subtype=native_subtype)
+            logger.info(f"Saved joined audio, validating: {output_file.name}")
 
-        # clear RAM again before validation
-        del current_audio
+            # clear RAM again before validation
+            del current_audio
 
-        # 5. validation checks
-        all_passed, val_summary = validate_stitched_output(files, output_file, overlaps_history, sr)
+            # 5. validation checks
+            all_passed, val_summary = validate_stitched_output(files, partial_file, overlaps_history, sr)
 
-        # quarantine failed joins with a rename
-        if not all_passed:
-            failed_path = output_file.with_name(f"{output_file.stem}_QCFAIL{output_file.suffix}")
-            try:
-                output_file.rename(failed_path)
-                logger.warning(f"Renamed failed join to {failed_path.name} for manual review.")
+            # quarantine failed joins under a _QCFAIL name
+            if all_passed:
+                os.replace(partial_file, output_file)
+            else:
+                failed_path = qcfail_path_for(output_file)
+                os.replace(partial_file, failed_path)
+                logger.warning(f"Saved failed join as {failed_path.name} for manual review.")
                 output_file = failed_path
-            except OSError as e:
-                logger.error(f"Could not rename failed output to flag it for review: {e}")
+        finally:
+            partial_file.unlink(missing_ok=True)
 
         # add seam metrics into audit data
         for i, (jump, status) in enumerate(val_summary["seam_metrics"]):
@@ -1108,6 +1129,7 @@ def process_bag(
 
 
 def main():
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
     args = parse_args()
 
     pkg_paths = []
