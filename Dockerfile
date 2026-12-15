@@ -18,8 +18,9 @@ RUN poetry install --only main
 FROM python:3.12.8-slim-bookworm
 # ffmpeg/ffprobe: join_audio and other media tools read and write through them
 # rsync: move_dd_collection copies bags with it
+# flac: transcode_media encodes WAV to FLAC with the reference encoder
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg rsync \
+    && apt-get install -y --no-install-recommends ffmpeg rsync flac \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app /app
 ENV PATH="/app/.venv/bin:$PATH" \

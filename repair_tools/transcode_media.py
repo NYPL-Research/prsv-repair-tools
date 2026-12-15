@@ -1,4 +1,16 @@
+"""Losslessly transcode WAV -> FLAC and MOV -> MKV (FFV1) in EditMasters or
+PreservationMasters, verify with framemd5, then delete the source.
+
+The source's checksum is checked against manifest-md5.txt first. Output is
+written to a hidden .<name>.partial<ext> file and renamed into place only
+after the lossless check passes, so an interrupted run never leaves a file
+that looks finished, and the source is deleted only after that.
+
+Exit codes: 0 every file transcoded (or nothing to do), 1 a file failed,
+2 bad arguments.
+"""
 import argparse
+import signal
 import subprocess
 import logging
 import re
@@ -42,7 +54,7 @@ TRANSCODERS = {
         'delete_source': True
     },
     'mov': {
-        'command_base': ['ffmpeg', '-y', '-i'],
+        'command_base': ['ffmpeg', '-nostdin', '-y', '-i'],
         'input_ext': '.mov',
         'output_ext': '.mkv',
         'find_pattern': '*.[mM][oO][vV]',
@@ -116,6 +128,16 @@ def verify_file_checksum(file_path: Path, manifest_data: dict) -> bool: # gemini
         logger.error(f"Error reading file for checksum {file_path.name}: {e}")
         return False
 
+def partial_path_for(output_file: Path) -> Path:
+    """Hidden temp name next to the output; keeps the extension so flac/ffmpeg pick the format."""
+    return output_file.with_name(f".{output_file.stem}.partial{output_file.suffix}")
+
+
+def exit_on_sigterm(signum, frame):
+    # docker stop sends SIGTERM; raising lets the finally blocks remove partial files
+    raise SystemExit(128 + signum)
+
+
 def transcode_single_file(input_file: Path, output_file: Path, config: dict) -> bool:
     command = config['command_base'] + [str(input_file)]
     
@@ -128,7 +150,7 @@ def transcode_single_file(input_file: Path, output_file: Path, config: dict) -> 
         command += [str(output_file)]
     
     try:
-        subprocess.run(command, capture_output=True, text=True, check=True)
+        subprocess.run(command, capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
         
         if config.get('validate_output'):
             if not (output_file.exists() and output_file.stat().st_size > 0):
@@ -138,6 +160,9 @@ def transcode_single_file(input_file: Path, output_file: Path, config: dict) -> 
         return True
     except subprocess.CalledProcessError as e:
         logger.error(f"Transcoding failed for {input_file.name}: {e.stderr}")
+        return False
+    except OSError as e:
+        logger.error(f"Could not run {command[0]} for {input_file.name}: {e}")
         return False
 
 def verify_lossless(input_file: Path, output_file: Path) -> bool:
@@ -168,33 +193,34 @@ def process_file_worker(input_file: Path, config: dict, manifest_data: dict) -> 
         logger.error(f"Aborting transcode for {input_file.name} due to checksum failure.")
         return output_file, False
         
-    # transcode
+    # transcode to a partial file; it gets its final name only once verified
     logger.info(f"Transcoding {input_file} to {output_file}")
-    success = transcode_single_file(input_file, output_file, config)
-    
-    if success:
-        if verify_lossless(input_file, output_file):
-            logger.info(f"Lossless verification passed for: {output_file.name}")
-            if config.get('delete_source') and input_file.exists():
-                input_file.unlink()
-                logger.info(f"Deleted source: {input_file.name}")
-        else:
-            logger.error(f"Lossless verification FAILED. Streams do not match for: {input_file.name}")
-            if output_file.exists():
-                output_file.unlink()
-                logger.info(f"Deleted failed transcoded output: {output_file.name}")
-            success = False
-    else:
-        logger.error(f"Failed to transcode: {input_file.name}")
-        if output_file.exists():
-            output_file.unlink()
-            
-    return output_file, success
+    partial_file = partial_path_for(output_file)
+    try:
+        success = transcode_single_file(input_file, partial_file, config)
+        if not success:
+            logger.error(f"Failed to transcode: {input_file.name}")
+            return output_file, False
 
-def run_transcoding(args: argparse.Namespace, type_filter: str = None) -> None:
+        if not verify_lossless(input_file, partial_file):
+            logger.error(f"Lossless verification FAILED. Streams do not match for: {input_file.name}")
+            return output_file, False
+
+        os.replace(partial_file, output_file)
+        logger.info(f"Lossless verification passed for: {output_file.name}")
+    finally:
+        partial_file.unlink(missing_ok=True)
+
+    if config.get('delete_source') and input_file.exists():
+        input_file.unlink()
+        logger.info(f"Deleted source: {input_file.name}")
+    return output_file, True
+
+def run_transcoding(args: argparse.Namespace, type_filter: str = None) -> int:
+    """Returns an exit code: 0 all transcoded or nothing to do, 1 failures, 2 nothing usable given."""
     if getattr(args, 'packages', None) is None:
         logger.warning("No package or directory provided. Please use --package or --directory.")
-        return
+        return 2
 
     dir_pattern = re.compile(r"^\d{6}$")
     potential_packages = set()
@@ -211,7 +237,7 @@ def run_transcoding(args: argparse.Namespace, type_filter: str = None) -> None:
 
     if not valid_packages:
         logger.warning("No valid package directories (matching 6 digits) found to process.")
-        return
+        return 2
 
     logger.info(f"Found {len(valid_packages)} valid package(s) to process. Scanning for files...")
 
@@ -250,7 +276,7 @@ def run_transcoding(args: argparse.Namespace, type_filter: str = None) -> None:
                 all_tasks.append((f, config, manifest_data))
     if not all_tasks:
         logger.info("No files found to transcode in any of the provided packages.")
-        return
+        return 0
 
     workers = 1 # os.cpu_count() or 4
     logger.info(f"Initiating batch transcoding for {len(all_tasks)} files using {workers} workers.")
@@ -275,8 +301,10 @@ def run_transcoding(args: argparse.Namespace, type_filter: str = None) -> None:
                 pbar.update(1)
 
     logger.info(f"Processing completed: {success_count} successful, {failure_count} failed.")
+    return 1 if failure_count else 0
 
-def main() -> None:
+def main() -> int:
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
     args = parse_args()
     
     type_filter = None
@@ -286,7 +314,7 @@ def main() -> None:
     elif 'mov_to_mkv' in cmd_name:
         type_filter = 'mov'
         
-    run_transcoding(args, type_filter=type_filter)
+    return run_transcoding(args, type_filter=type_filter)
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
