@@ -9,7 +9,7 @@ import logging
 from pathlib import Path
 import repair_tools.path_tools.search_index as search_index
 import repair_tools.create_manifest as cm
-import repair_tools.create_bag_strucutre as cbs
+import repair_tools.create_bag_structure as cbs
 
 logging.basicConfig(
     level=logging.INFO,
