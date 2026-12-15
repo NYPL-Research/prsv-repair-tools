@@ -1,17 +1,28 @@
+"""Report bags larger than a size limit.
+
+Bags are the folders two levels below each --directory (<dir>/<group>/<bag>).
+
+Exit codes: 0 no bag over the limit, 1 one or more bags over the limit,
+2 bad arguments, 3 some folders could not be read, so sizes may be too low.
+"""
 import argparse
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from repair_tools.utils.cli import extant_dir
 from repair_tools.utils.format_utils import print_standard_summary
 
+EXIT_OVER_LIMIT = 1
+EXIT_INCOMPLETE = 3
+
 def parse_args():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 
     parser.add_argument(
         "--directory",
         "-d",
-        type=Path, 
+        type=extant_dir,
         nargs='+',
         required=True,
         help="One or more base directories to scan"
@@ -30,8 +41,14 @@ def parse_args():
     )
     return parser.parse_args()
 
-def get_bag_size(path: Path) -> int:
+def warn(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
+def get_bag_size(path: Path) -> tuple[int, int]:
+    """Total size of regular files under path (symlinks not followed), and how many entries could not be read."""
     total = 0
+    errors = 0
     stack = [path]
     
     while stack:
@@ -48,19 +65,23 @@ def get_bag_size(path: Path) -> int:
                             total += entry.stat().st_size
                         elif entry.is_dir():
                             stack.append(entry.path)
-                    except (PermissionError, FileNotFoundError):
-                        continue
-        except (PermissionError, FileNotFoundError):
+                    except FileNotFoundError:
+                        continue  # removed while scanning
+                    except OSError as e:
+                        errors += 1
+                        warn(f"Could not read {entry.path}: {e}")
+        except FileNotFoundError:
             continue
-            
-    return total
+        except OSError as e:
+            errors += 1
+            warn(f"Could not read {current_dir}: {e}")
 
-def check_structure(base_path: Path, size_limit_gb: float, max_workers: int):
-    if not base_path.exists() or not base_path.is_dir():
-        print(f"Skipping invalid directory: {base_path}")
-        return {}
+    return total, errors
 
+def check_structure(base_path: Path, size_limit_gb: float, max_workers: int) -> tuple[dict, int]:
+    """Returns ({bag path: size in GB} for bags over the limit, number of read errors)."""
     print(f"Scanning bags in '{base_path}'...")
+    errors = 0
 
     bags_to_scan = []
     
@@ -71,11 +92,12 @@ def check_structure(base_path: Path, size_limit_gb: float, max_workers: int):
                     for bag_dir in group_dir.iterdir():
                         if bag_dir.is_dir() and not bag_dir.is_symlink():
                             bags_to_scan.append(bag_dir)
-                except PermissionError:
-                    print(f"Permission denied: {group_dir}")
-    except PermissionError:
-        print(f"Permission denied: {base_path}")
-        return {}
+                except OSError as e:
+                    errors += 1
+                    warn(f"Could not read {group_dir}: {e}")
+    except OSError as e:
+        warn(f"Could not read {base_path}: {e}")
+        return {}, errors + 1
 
     bad_dirs = {}
     
@@ -90,31 +112,42 @@ def check_structure(base_path: Path, size_limit_gb: float, max_workers: int):
         for future in as_completed(future_to_path):
             bag_path = future_to_path[future]
             try:
-                size_bytes = future.result()
+                size_bytes, bag_errors = future.result()
+                errors += bag_errors
                 size_gb = size_bytes / (1024**3)
 
                 if size_gb > size_limit_gb:
                     bad_dirs[str(bag_path)] = size_gb
                     
             except Exception as exc:
-                print(f"Error scanning {bag_path.name}: {exc}")
+                errors += 1
+                warn(f"Error scanning {bag_path}: {exc}")
 
-    return bad_dirs
+    return bad_dirs, errors
 
-def main():
+def main() -> int:
     args = parse_args()
+    if args.limit <= 0 or args.workers < 1:
+        print("--limit must be above 0 and --workers at least 1", file=sys.stderr)
+        return 2
     bad_dirs = {}
+    errors = 0
 
     for dir_path in args.directory:
-        result_dict = check_structure(dir_path, args.limit, args.workers)
+        result_dict, dir_errors = check_structure(dir_path, args.limit, args.workers)
         bad_dirs.update(result_dict)
+        errors += dir_errors
 
     if bad_dirs:
-        stats = {dirname: f"{total_gb:.2f} GB" for dirname, total_gb in bad_dirs.items()}
+        stats = {dirname: f"{total_gb:.2f} GB" for dirname, total_gb in sorted(bad_dirs.items())}
         print_standard_summary("Base dirs containing large bags", stats)
-        sys.exit(1)
     else:
         print_standard_summary("Limit Check", {"Status": "No bags exceeded the limit."})
 
+    if errors:
+        warn(f"{errors} folder(s) or file(s) could not be read; reported sizes may be too low.")
+        return EXIT_INCOMPLETE
+    return EXIT_OVER_LIMIT if bad_dirs else 0
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
