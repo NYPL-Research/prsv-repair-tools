@@ -5,6 +5,7 @@ import re
 import os
 import sys
 import hashlib
+import tempfile
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from tqdm import tqdm
@@ -143,17 +144,10 @@ def verify_lossless(input_file: Path, output_file: Path) -> bool:
     """Verifies lossless integrity between source and output using framemd5."""
     logger.info(f"Validating lossless integrity for {output_file.name}...")
     
-    src_fmd5 = vt.generate_framemd5(input_file)
-    dst_fmd5 = vt.generate_framemd5(output_file)
-    
-    is_lossless = False
-    if src_fmd5 and dst_fmd5 and src_fmd5.exists() and dst_fmd5.exists():
-        is_lossless = filecmp.cmp(src_fmd5, dst_fmd5, shallow=False)
-        
-    if src_fmd5 and src_fmd5.exists(): src_fmd5.unlink()
-    if dst_fmd5 and dst_fmd5.exists(): dst_fmd5.unlink()
-    
-    return is_lossless
+    with tempfile.TemporaryDirectory(prefix="transcode_media_") as tmp:
+        src_fmd5 = vt.generate_framemd5(input_file, Path(tmp) / "src")
+        dst_fmd5 = vt.generate_framemd5(output_file, Path(tmp) / "dst")
+        return filecmp.cmp(src_fmd5, dst_fmd5, shallow=False)
 
 def process_file_worker(input_file: Path, config: dict, manifest_data: dict) -> tuple[Path, bool]:
     output_file = input_file.with_suffix(config['output_ext'])

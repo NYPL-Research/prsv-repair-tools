@@ -1,5 +1,17 @@
+"""Verify that each service copy matches its preservation master: it exists,
+is not empty, and its duration is within --margin seconds (optionally also
+identical framemd5 for lossless video).
+
+--delete-invalid deletes a service copy only when it definitely failed a
+check, never when a check could not be run (e.g. ffprobe could not read it).
+
+Exit codes: 0 every pair verified, 1 a pair is invalid, could not be
+checked, or is missing its PM or SC, 2 bad arguments.
+"""
 import argparse
 import datetime
+import sys
+import tempfile
 import logging
 import subprocess
 import re
@@ -54,6 +66,9 @@ def parse_args() -> argparse.Namespace:
 def get_base_name(filename: str) -> str: # made a function fo future reuse
     return re.sub(r'_(pm|sc|em)$', '', filename, flags=re.IGNORECASE)
 
+VERIFIED, INVALID, ERROR = "verified", "invalid", "error"
+
+
 def get_media_duration(file_path: Path) -> float:
     cmd = [
         'ffprobe', '-v', 'error', # log level == error
@@ -68,98 +83,101 @@ def get_media_duration(file_path: Path) -> float:
         logging.error(f"Failed to get duration for {file_path.name}: {e}")
         return -1.0
 
-def generate_framemd5(file_path: Path) -> Path:
-    """Generates a framemd5 sidecar file next to the target media."""
-    output_path = file_path.parent / f"{file_path.stem}.framemd5"
+def generate_framemd5(file_path: Path, output_dir: Path) -> Path:
+    """Generates a framemd5 file for the media in output_dir (never inside the package)."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_path = output_dir / f"{file_path.stem}.framemd5"
     cmd = [
-        'ffmpeg', '-v', 'error', '-y', 
+        'ffmpeg', '-nostdin', '-v', 'error', '-y',
         '-i', str(file_path), 
         '-f', 'framemd5', str(output_path)
     ]
-    subprocess.run(cmd, capture_output=True, text=True, check=True)
+    subprocess.run(cmd, capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
     return output_path
 
-def verify_transcode_success(pm_path: Path, sc_path: Path, margin: float) -> bool:
+def check_transcode(pm_path: Path, sc_path: Path, margin: float) -> str:
+    """Returns VERIFIED, INVALID (a check failed) or ERROR (a check could not be run)."""
     if not sc_path.exists() or sc_path.stat().st_size == 0:
         logging.error(f"Verification failed: {sc_path.name} does not exist or is empty.")
-        return False
-        
+        return INVALID
+
     pm_duration = get_media_duration(pm_path)
     sc_duration = get_media_duration(sc_path)
-    
+
     if pm_duration < 0 or sc_duration < 0:
-        logging.error(f"Verification failed: Could not retrieve duration for {pm_path.name} or {sc_path.name}.")
-        return False
-        
-    # 0.5s margin 
+        logging.error(f"Could not verify: no duration for {pm_path.name} or {sc_path.name}.")
+        return ERROR
+
+    # 0.5s margin
     duration_diff = abs(pm_duration - sc_duration)
     if duration_diff > margin:
         logging.error(f"Verification failed: Duration mismatch for {sc_path.name}. PM: {pm_duration}s, SC: {sc_duration}s (diff: {duration_diff:.3f}s)")
-        return False
-        
+        return INVALID
+
     logging.info(f"Duration verified successfully for {sc_path.name}. Diff: {duration_diff:.3f}s")
-    return True
+    return VERIFIED
+
+
+def verify_transcode_success(pm_path: Path, sc_path: Path, margin: float) -> bool:
+    """True only if the service copy verified (used by download_sc_mp4)."""
+    return check_transcode(pm_path, sc_path, margin) == VERIFIED
 
 def process_pair(pm_path: Path, sc_path: Path, args: argparse.Namespace) -> dict:
     resolved_pm = dscmp4.resolve_path(pm_path, args.fix_sympath)
     resolved_sc = dscmp4.resolve_path(sc_path, args.fix_sympath)
     
-    is_verified = verify_transcode_success(resolved_pm, resolved_sc, args.margin)
-    
-    if is_verified and args.check_framemd5 and resolved_pm.suffix.lower() in {'.mkv', '.mov', '.dv'}:
+    status = check_transcode(resolved_pm, resolved_sc, args.margin)
+
+    if status == VERIFIED and args.check_framemd5 and resolved_pm.suffix.lower() in {'.mkv', '.mov', '.dv'}:
         try:
             logging.info(f"Generating framemd5 for {pm_path.name} and {sc_path.name}...")
-            pm_md5 = generate_framemd5(resolved_pm)
-            sc_md5 = generate_framemd5(resolved_sc)
-            
-            if not filecmp.cmp(pm_md5, sc_md5, shallow=False):
-                logging.error(f"Framemd5 verification failed: Hash mismatch between {pm_path.name} and {sc_path.name}")
-                is_verified = False
-            else:
-                logging.info(f"Framemd5 verified successfully for {sc_path.name}")
-        except subprocess.CalledProcessError as e:
-            logging.error(f"Failed to generate framemd5: {e.stderr}")
-            is_verified = False
+            with tempfile.TemporaryDirectory(prefix="verify_transcode_") as tmp:
+                pm_md5 = generate_framemd5(resolved_pm, Path(tmp) / "pm")
+                sc_md5 = generate_framemd5(resolved_sc, Path(tmp) / "sc")
+                if not filecmp.cmp(pm_md5, sc_md5, shallow=False):
+                    logging.error(f"Framemd5 verification failed: Hash mismatch between {pm_path.name} and {sc_path.name}")
+                    status = INVALID
+                else:
+                    logging.info(f"Framemd5 verified successfully for {sc_path.name}")
+        except (subprocess.CalledProcessError, OSError) as e:
+            logging.error(f"Could not verify: failed to generate framemd5: {getattr(e, 'stderr', e)}")
+            status = ERROR
 
-    if not is_verified and args.delete_invalid:
+    if status == INVALID and args.delete_invalid and sc_path.exists():
         try:
             sc_path.unlink()
             logging.info(f"Deleted invalid file: {sc_path.name}")
         except Exception as e:
             logging.error(f"Failed to delete {sc_path.name}: {e}")
-            
-    return {'status': 'verified' if is_verified else 'invalid', 'file': sc_path.name}
 
-    if not is_verified and args.delete_invalid:
-        try:
-            sc_path.unlink()
-            logging.info(f"Deleted invalid file: {sc_path.name}")
-        except Exception as e:
-            logging.error(f"Failed to delete {sc_path.name}: {e}")
-            
-    return {'status': 'verified' if is_verified else 'invalid', 'file': sc_path.name}
+    return {'status': status, 'file': sc_path.name}
 
 
-def main():
+def main() -> int:
     args = parse_args()
-    if not args.logpath.exists():
+    try:
         args.logpath.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        print(f"Cannot create log folder {args.logpath} ({e}); pass a writable --logpath.", file=sys.stderr)
+        return 2
     setup_logging(args.logpath / f"verify_transcode_{datetime.datetime.now():%Y%m%d}.log", noisy_loggers=['repair_tools', 'ffmpeg'])
 
     if not getattr(args, 'packages', None):
         logging.error("No package or directory provided. Please use --package or --directory.")
-        return
+        return 2
 
     pkg_paths = []
     dir_pattern = re.compile(r"^\d{6}$")  # change or add when including digarch
     
-    for p in args.packages:
+    for p in sorted(args.packages):
         if p.is_dir() and dir_pattern.match(p.name):
             pkg_paths.append(p)
-    
+        else:
+            logging.warning(f"Skipping {p}: not a six-digit package folder")
+
     if not pkg_paths:
         logging.warning("No package directories found.")
-        return
+        return 2
 
     stats = {
         'total_packages': len(pkg_paths),
@@ -167,6 +185,8 @@ def main():
         'sc_found': 0,
         'verified': 0, # using verified instead of 'valid' to avoid confusion with validation script
         'invalid': 0,
+        'could_not_check': 0,
+        'missing_pm_or_sc': 0,
     }
     
     max_workers = 1 #or os.cpu_count()
@@ -192,10 +212,12 @@ def main():
 
             if not pm_files:
                 logging.warning(f"No PM files found for {pkg_path.name}")
+                stats['missing_pm_or_sc'] += len(sc_files) or 1
                 continue
-            
+
             if not sc_files:
                 logging.warning(f"No SC files found for {pkg_path.name}")
+                stats['missing_pm_or_sc'] += len(pm_files)
                 continue
             
             pm_dict = {get_base_name(file.stem): file for file in pm_files}
@@ -205,6 +227,7 @@ def main():
             missing_pm = set(sc_dict.keys()) - set(pm_dict.keys())
             common_bases = set(pm_dict.keys()) & set(sc_dict.keys())
 
+            stats['missing_pm_or_sc'] += len(missing_sc) + len(missing_pm)
             if missing_sc:
                 logging.warning(f"Missing SC files for {pkg_path.name}: {', '.join([pm_dict[b].name for b in missing_sc])}")
             
@@ -213,19 +236,21 @@ def main():
             
             futures = {
                 executor.submit(process_pair, pm_dict[base], sc_dict[base], args): base
-                for base in common_bases
+                for base in sorted(common_bases)
             }
             
             for future in concurrent.futures.as_completed(futures):
                 try:
                     result = future.result()
-                    if result['status'] == 'verified':
+                    if result['status'] == VERIFIED:
                         stats['verified'] += 1
-                    else:
+                    elif result['status'] == INVALID:
                         stats['invalid'] += 1
+                    else:
+                        stats['could_not_check'] += 1
                 except Exception as e:
                     logging.error(f"Unexpected error processing pair: {e}")
-                    stats['invalid'] += 1
+                    stats['could_not_check'] += 1
 
     print_standard_summary(
         title="Verification Results",
@@ -234,6 +259,10 @@ def main():
         print_to_console=True
     )
 
+    if stats['invalid'] or stats['could_not_check'] or stats['missing_pm_or_sc']:
+        return 1
+    return 0
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
 
