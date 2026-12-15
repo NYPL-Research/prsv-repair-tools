@@ -36,7 +36,10 @@ import datetime
 import logging
 import re
 import json
+import os
+import signal
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -45,6 +48,28 @@ from scipy.signal import correlate, correlation_lags
 
 
 VALID_MEDIA_EXTS = {".mp4", ".wav", ".flac"}
+
+# exit codes for batch use; with several sequences the worst outcome wins
+EXIT_OK = 0  # every sequence joined, skipped or dry-run, or nothing to do
+EXIT_ERROR = 1  # unexpected failure (I/O, disk full, bug): investigate, retry
+EXIT_USAGE = 2  # bad command-line arguments: fix the command
+EXIT_BAD_INPUT = 3  # package or parts missing, unreadable or mismatched: fix inputs
+EXIT_QC_FAILED = 4  # join failed validation (_QCFAIL written) or awaits review
+
+STATUS_EXIT = {
+    "joined": EXIT_OK,
+    "skipped": EXIT_OK,
+    "dry_run": EXIT_OK,
+    "nothing_to_do": EXIT_OK,
+    "bad_input": EXIT_BAD_INPUT,
+    "qc_failed": EXIT_QC_FAILED,
+    "needs_review": EXIT_QC_FAILED,
+    "error": EXIT_ERROR,
+}
+
+
+class BadInputError(RuntimeError):
+    """The parts can't be joined as they are: fix the inputs rather than retry."""
 
 
 def setup_terminal_logger():
@@ -142,7 +167,10 @@ def parse_args():
         default=None,
         help="Append one CSV row per seam (package, boundary, overlap, confidence, gain) to this path.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not (args.package or args.directory):
+        parser.error("specify either --package (-p) or --directory (-d)")
+    return args
 
 def format_duration_human(total_seconds):
     """Formats seconds into standard archival timecode: HH:MM:SS.mmm."""
@@ -212,7 +240,7 @@ def audio_to_float(file_path, target_sr=None):
     if ext in [".wav", ".flac"]:
         data, sr = sf.read(str(path_obj), dtype="float32")
         if target_sr is not None and sr != target_sr:
-            raise RuntimeError(
+            raise BadInputError(
                 f"Sample rate mismatch: {path_obj.name} is {sr} Hz, expected {target_sr} Hz "
                 "(to match the first part). Shouldn't join parts with mismatched sample rates."
             )
@@ -870,6 +898,20 @@ def generate_audit_table(
     return "\n".join(lines)
 
 
+def partial_path_for(output_file):
+    """Hidden temp name next to the output; keeps the extension so soundfile/ffmpeg pick the format."""
+    return output_file.with_name(f".{output_file.stem}.partial{output_file.suffix}")
+
+
+def qcfail_path_for(output_file):
+    return output_file.with_name(f"{output_file.stem}_QCFAIL{output_file.suffix}")
+
+
+def exit_on_sigterm(signum, frame):
+    # docker stop sends SIGTERM; raising lets the finally blocks remove partial files
+    raise SystemExit(128 + signum)
+
+
 SEAM_REPORT_FIELDS = [
     "package", "output_file", "location", "boundary",
     "overlap_samples", "overlap_sec", "confidence", "gain_db", "process_time",
@@ -887,6 +929,300 @@ def append_seam_report_row(csv_path, row):
         writer.writerow(row)
 
 
+def make_result(pkg_dir, output_file, location, parts, status, message="", **extra):
+    """One JSON-ready result line per sequence (or per package when there is nothing to join)."""
+    return {
+        "timestamp": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "package": str(pkg_dir),
+        "output": str(output_file) if output_file is not None else None,
+        "location": location,
+        "parts": [str(p) for p in parts],
+        "status": status,
+        "exit_code": STATUS_EXIT[status],
+        "message": message,
+        **extra,
+    }
+
+
+def overall_exit_code(results):
+    """The worst outcome across all results decides the run's exit code."""
+    codes = {r["exit_code"] for r in results}
+    for code in (EXIT_ERROR, EXIT_QC_FAILED, EXIT_BAD_INPUT):
+        if code in codes:
+            return code
+    return EXIT_OK
+
+
+def check_parts_compatible(files):
+    """Reads every part's header up front so bad inputs fail before any audio is decoded."""
+    metas = []
+    for pf in files:
+        try:
+            metas.append(get_file_metadata(pf))
+        except (OSError, RuntimeError) as e:
+            raise BadInputError(f"cannot read {pf.name}: {e}") from e
+
+    first_sr, first_ch = metas[0][0], metas[0][1]
+    for pf, (sr_i, ch_i, _, _, _) in zip(files[1:], metas[1:]):
+        if sr_i != first_sr:
+            raise BadInputError(
+                f"sample rate mismatch: {pf.name} is {sr_i} Hz, {files[0].name} is {first_sr} Hz"
+            )
+        if ch_i != first_ch:
+            raise BadInputError(
+                f"channel count mismatch: {pf.name} has {ch_i}, {files[0].name} has {first_ch}"
+            )
+    return metas
+
+
+def join_sequence(
+    pkg_dir,
+    output_file,
+    seq_info,
+    crossfade_sec,
+    min_corr,
+    merge_json_enabled,
+    match_gain,
+    dry_run,
+    pending_seam_rows,
+):
+    """Joins one sequence of part files; returns its result dict. Raises BadInputError for unusable parts."""
+    files = seq_info["parts"]
+    location = seq_info["location"]
+    role_label = location.upper()
+
+    def result(status, message="", **extra):
+        return make_result(pkg_dir, output_file, location, files, status, message, **extra)
+
+    # log file path: {pkg_title}_{location?}_joinaudiolog_{DDMMYYYY}.log
+    # (file itself is only created below, right before it's actually written to,
+    # so a --dry-run never touches the data directory)
+    date_stamp = datetime.datetime.now().strftime("%d%m%Y")
+    log_file_name = f"{pkg_dir.name}_{location}_joinaudiolog_{date_stamp}.log"
+    log_file_path = output_file.parent / log_file_name
+
+    logger.info(f"Processing sequence: {output_file.name} ({len(files)} parts) in location '{location}'")
+
+    part_numbers = seq_info["part_numbers"]
+    expected_numbers = list(range(part_numbers[0], part_numbers[0] + len(part_numbers)))
+    if part_numbers != expected_numbers:
+        missing = sorted(set(expected_numbers) - set(part_numbers))
+        missing_str = ", ".join(f"p{n:02d}" for n in missing)
+        raise BadInputError(
+            f"non-contiguous part numbers (found {['p%02d' % n for n in part_numbers]}, "
+            f"missing {missing_str}); skipping join until part number is resolved"
+        )
+
+    if len(files) < 2:
+        raise BadInputError(f"only one part found (p{part_numbers[0]:02d}); nothing to join it with")
+
+    if output_file.exists():
+        logger.warning(f"Joined file already exist: {output_file.name}. Skipping.")
+        return result("skipped", "joined file already exists")
+
+    failed_path = qcfail_path_for(output_file)
+    if failed_path.exists():
+        logger.warning(f"Previous join failed QC and awaits review: {failed_path.name}. Skipping.")
+        return result(
+            "needs_review",
+            f"{failed_path.name} exists from an earlier run; review it, then delete it to re-join",
+        )
+
+    # 1. get all source part metadata (and refuse incompatible parts before decoding)
+    part_metas = check_parts_compatible(files)
+    source_meta_list = []
+    for pf, (sr_i, ch_i, sub_i, dur_i, size_i) in zip(files, part_metas):
+        source_meta_list.append({
+            "filename": pf.name,
+            "role": role_label,
+            "format": pf.suffix.lstrip(".").upper(),
+            "subtype": sub_i,
+            "sr": f"{sr_i:,} Hz",
+            "ch": str(ch_i),
+            "duration": format_duration_human(dur_i),
+            "size": format_bytes_human(size_i),
+        })
+
+    # 2. decode initial file preserving attr
+    native_sr, native_ch, native_subtype, _, _ = part_metas[0]
+    current_audio, sr = audio_to_float(files[0], target_sr=native_sr)
+    logger.info(f"Initial: {files[0].name} ({len(current_audio)/sr:.2f}s)")
+
+    overlaps_history = []
+    seam_data_list = []
+    seams = []
+
+    # 3. stitch parts
+    for i in range(len(files) - 1):
+        next_file = files[i + 1]
+        next_audio, _ = audio_to_float(next_file, target_sr=sr)
+        overlap, conf, gain_ratio = find_part_overlap(
+            current_audio, next_audio, sr, min_corr=min_corr
+        )
+
+        gain_db = 20 * np.log10(gain_ratio) if gain_ratio > 0 else 0.0
+        gain_str = f"{gain_ratio:.3f} ({gain_db:+.2f} dB)"
+        overlap_sec_str = f"{overlap / sr:.4f} s"
+
+        if overlap > 0:
+            logger.info(f"  -> Join p{i+1:02d} -> p{i+2:02d}: Overlap {overlap} samples ({overlap_sec_str}), Conf: {conf:.3f}, Gain: {gain_str}")
+        else:
+            logger.info(f"  -> Join p{i+1:02d} -> p{i+2:02d}: Hard Cut (No overlap), Conf: {conf:.3f}")
+
+        seams.append({
+            "boundary": f"p{i+1:02d}->p{i+2:02d}",
+            "overlap_samples": int(overlap),
+            "overlap_sec": round(overlap / sr, 4),
+            "confidence": round(float(conf), 4),
+            "gain_db": round(float(gain_db), 3),
+        })
+
+        if pending_seam_rows is not None:
+            pending_seam_rows.append({
+                "package": pkg_dir.name,
+                "output_file": output_file.name,
+                "location": location,
+                "boundary": f"p{i+1:02d}->p{i+2:02d}",
+                "overlap_samples": overlap,
+                "overlap_sec": f"{overlap / sr:.4f}",
+                "confidence": f"{conf:.4f}",
+                "gain_db": f"{gain_db:.3f}",
+            })
+
+        new_audio = stitch_parts(
+            current_audio,
+            next_audio,
+            overlap,
+            sr,
+            crossfade_sec=crossfade_sec,
+            gain_ratio=gain_ratio,
+            match_gain=match_gain,
+        )
+        overlaps_history.append(overlap)
+
+        # clear RAM before next part
+        del current_audio
+        del next_audio
+        current_audio = new_audio
+
+        seam_data_list.append({
+            "boundary": f"p{i+1:02d} -> p{i+2:02d}",
+            "overlap": overlap,
+            "overlap_sec": overlap_sec_str,
+            "confidence": f"{conf:.3f}",
+            "gain_str": gain_str,
+        })
+
+    if dry_run:
+        # detection only: no output written, nothing to validate or merge
+        del current_audio
+        logger.info(f"[DRY RUN] Detected {len(files) - 1} seam(s) for {output_file.name}; no output written.")
+        return result("dry_run", "detection only; nothing written", seams=seams)
+
+    # 4. save output to a hidden partial file; it only gets a final name
+    # once validation has run, so an interrupted join never leaves a
+    # file that looks finished
+    partial_file = partial_path_for(output_file)
+    try:
+        save_audio(partial_file, current_audio, sr, subtype=native_subtype)
+        logger.info(f"Saved joined audio, validating: {output_file.name}")
+
+        # clear RAM again before validation
+        del current_audio
+
+        # 5. validation checks
+        all_passed, val_summary = validate_stitched_output(files, partial_file, overlaps_history, sr)
+
+        # quarantine failed joins under a _QCFAIL name
+        if all_passed:
+            os.replace(partial_file, output_file)
+        else:
+            os.replace(partial_file, failed_path)
+            logger.warning(f"Saved failed join as {failed_path.name} for manual review.")
+            output_file = failed_path
+    finally:
+        partial_file.unlink(missing_ok=True)
+
+    # add seam metrics into audit data
+    for i, (jump, status) in enumerate(val_summary["seam_metrics"]):
+        seam_data_list[i]["jump"] = f"{jump:.4f} ({'Pass' if jump <= 0.40 else 'Warn'})"
+        seam_data_list[i]["status"] = status
+        seams[i]["jump"] = round(float(jump), 4)
+        seams[i]["seam_status"] = status
+
+    # 6. get finalized output metadata
+    out_sr, out_ch, out_sub, out_dur, out_sz = get_file_metadata(output_file)
+    fmt_label = output_file.suffix.lstrip(".").upper()
+    if fmt_label == "WAV":
+        fmt_label = "WAV (RF64)"
+
+    output_meta = {
+        "filename": output_file.name,
+        "role": role_label,
+        "format": fmt_label,
+        "subtype": out_sub,
+        "sr": f"{out_sr:,} Hz",
+        "ch": str(out_ch),
+        "duration": format_duration_human(out_dur),
+        "size": format_bytes_human(out_sz),
+    }
+
+    # 7. write table to logfile
+    audit_logger = get_file_logger(log_file_path)
+    audit_table_text = generate_audit_table(
+        pkg_title=pkg_dir.name,
+        location=location,
+        log_file_name=log_file_name,
+        source_meta_list=source_meta_list,
+        seam_data_list=seam_data_list,
+        output_meta=output_meta,
+        val_summary=val_summary,
+    )
+    audit_logger.info(audit_table_text)
+    logger.info(f"Audit table logged to: {log_file_path.name}")
+
+    qc = {
+        "passed": bool(all_passed),
+        "expected_samples": int(val_summary["expected_samples"]),
+        "actual_samples": int(val_summary["actual_samples"]),
+        "sample_diff": int(val_summary["sample_diff"]),
+        "head_snr_db": round(float(val_summary["head_snr"]), 2),
+        "tail_snr_db": round(float(val_summary["tail_snr"]), 2),
+    }
+    extra = {"seams": seams, "qc": qc, "duration_sec": round(float(out_dur), 3), "audit_log": str(log_file_path)}
+
+    if not all_passed:
+        logger.warning(f"[FAIL] QC failed. Output flagged for review: {output_file.name}")
+        return make_result(
+            pkg_dir, output_file, location, files, "qc_failed",
+            "joined file failed validation; saved under _QCFAIL name for review", **extra,
+        )
+
+    logger.info(f"[PASS] QC validated for {output_file.name}")
+
+    # 8. json merging
+    if merge_json_enabled:
+        part_jsons = [f.with_suffix(".json") for f in files if f.with_suffix(".json").exists()]
+        if part_jsons:
+            target_json = output_file.with_suffix(".json")
+            if target_json.exists():
+                logger.info(f"Output JSON already exists: {target_json.name}. Skipping JSON merge.")
+            else:
+                logger.info(f"Merging {len(part_jsons)} part JSON files -> {target_json.name}")
+                try:
+                    merge_jsons(part_jsons, joined_media_path=output_file, output_json_path=target_json)
+                except Exception as e:
+                    logger.exception(f"JSON merge failed for {target_json.name}")
+                    return result(
+                        "error",
+                        f"joined and validated, but JSON merge failed ({type(e).__name__}: {e}); "
+                        "merge the JSON by hand",
+                        **extra,
+                    )
+
+    return result("joined", **extra)
+
+
 def process_bag(
     package_path,
     crossfade_sec=0.1,
@@ -896,210 +1232,57 @@ def process_bag(
     match_gain=True,
     dry_run=False,
     seam_report_path=None,
+    on_result=None,
 ):
+    """Joins every part sequence in one package. Returns one result dict per sequence;
+    on_result, if given, is called with each result as soon as it is known."""
     start_time = datetime.datetime.now()
     pkg_dir = Path(package_path)
-    part_files = find_part_files(pkg_dir, include_service_copies=include_service_copies)
     results = []
-    pending_seam_rows = []
+    pending_seam_rows = [] if seam_report_path is not None else None
 
+    def report(res):
+        results.append(res)
+        if on_result is not None:
+            on_result(res)
+
+    part_files = find_part_files(pkg_dir, include_service_copies=include_service_copies)
     if not part_files:
         logger.info(f"Skipping {pkg_dir.name}: No matching EditMasters or ServiceCopies parts found.")
+        report(make_result(pkg_dir, None, None, [], "nothing_to_do", "no EditMasters or ServiceCopies part files"))
         return results
 
     grouped_sequences = group_part_files(part_files)
     logger.info(f"Package: {pkg_dir.name} | Sequences found to process: {len(grouped_sequences)}")
 
     for output_file, seq_info in grouped_sequences.items():
-        files = seq_info["parts"]
-        location = seq_info["location"]
-        role_label = location.upper()
-
-        # log file path: {pkg_title}_{location?}_joinaudiolog_{DDMMYYYY}.log
-        # (file itself is only created below, right before it's actually written to,
-        # so a --dry-run never touches the data directory)
-        date_stamp = datetime.datetime.now().strftime("%d%m%Y")
-        log_file_name = f"{pkg_dir.name}_{location}_joinaudiolog_{date_stamp}.log"
-        log_file_path = output_file.parent / log_file_name
-
-        logger.info(f"Processing sequence: {output_file.name} ({len(files)} parts) in location '{location}'")
-
-        part_numbers = seq_info["part_numbers"]
-        expected_numbers = list(range(part_numbers[0], part_numbers[0] + len(part_numbers)))
-        if part_numbers != expected_numbers:
-            missing = sorted(set(expected_numbers) - set(part_numbers))
-            missing_str = ", ".join(f"p{n:02d}" for n in missing)
-            logger.error(
-                f"Skipping sequence {output_file.name}: non-contiguous part numbers "
-                f"(found {['p%02d' % n for n in part_numbers]}, missing {missing_str}). "
-                "Skipping join until part number is resolved."
-            )
-            continue
-
-        if output_file.exists():
-            logger.warning(f"Joined file already exist: {output_file.name}. Skipping.")
-            continue
-
-        # 1. get all source part metadata
-        source_meta_list = []
-        for pf in files:
-            sr_i, ch_i, sub_i, dur_i, size_i = get_file_metadata(pf)
-            source_meta_list.append({
-                "filename": pf.name,
-                "role": role_label,
-                "format": pf.suffix.lstrip(".").upper(),
-                "subtype": sub_i,
-                "sr": f"{sr_i:,} Hz",
-                "ch": str(ch_i),
-                "duration": format_duration_human(dur_i),
-                "size": format_bytes_human(size_i),
-            })
-
-        # 2. decode initial file preserving attr
-        native_sr, native_ch, native_subtype, _, _ = get_file_metadata(files[0])
-        current_audio, sr = audio_to_float(files[0], target_sr=native_sr)
-        print(f"Initial: {files[0].name} ({len(current_audio)/sr:.2f}s)")
-
-        overlaps_history = []
-        seam_data_list = []
-
-        # 3. stitch parts
-        for i in range(len(files) - 1):
-            next_file = files[i + 1]
-            next_audio, _ = audio_to_float(next_file, target_sr=sr)
-            overlap, conf, gain_ratio = find_part_overlap(
-                current_audio, next_audio, sr, min_corr=min_corr
-            )
-
-            gain_db = 20 * np.log10(gain_ratio) if gain_ratio > 0 else 0.0
-            gain_str = f"{gain_ratio:.3f} ({gain_db:+.2f} dB)"
-            overlap_sec_str = f"{overlap / sr:.4f} s"
-
-            if overlap > 0:
-                logger.info(f"  -> Join p{i+1:02d} -> p{i+2:02d}: Overlap {overlap} samples ({overlap_sec_str}), Conf: {conf:.3f}, Gain: {gain_str}")
-            else:
-                logger.info(f"  -> Join p{i+1:02d} -> p{i+2:02d}: Hard Cut (No overlap), Conf: {conf:.3f}")
-
-            if seam_report_path is not None:
-                pending_seam_rows.append({
-                    "package": pkg_dir.name,
-                    "output_file": output_file.name,
-                    "location": location,
-                    "boundary": f"p{i+1:02d}->p{i+2:02d}",
-                    "overlap_samples": overlap,
-                    "overlap_sec": f"{overlap / sr:.4f}",
-                    "confidence": f"{conf:.4f}",
-                    "gain_db": f"{gain_db:.3f}",
-                })
-
-            new_audio = stitch_parts(
-                current_audio,
-                next_audio,
-                overlap,
-                sr,
+        try:
+            res = join_sequence(
+                pkg_dir,
+                output_file,
+                seq_info,
                 crossfade_sec=crossfade_sec,
-                gain_ratio=gain_ratio,
+                min_corr=min_corr,
+                merge_json_enabled=merge_json_enabled,
                 match_gain=match_gain,
+                dry_run=dry_run,
+                pending_seam_rows=pending_seam_rows,
             )
-            overlaps_history.append(overlap)
-
-            # clear RAM before next part
-            del current_audio
-            del next_audio
-            current_audio = new_audio
-
-            seam_data_list.append({
-                "boundary": f"p{i+1:02d} -> p{i+2:02d}",
-                "overlap": overlap,
-                "overlap_sec": overlap_sec_str,
-                "confidence": f"{conf:.3f}",
-                "gain_str": gain_str,
-            })
-
-        if dry_run:
-            # detection only: no output written, nothing to validate or merge
-            del current_audio
-            logger.info(f"[DRY RUN] Detected {len(files) - 1} seam(s) for {output_file.name}; no output written.")
-            continue
-
-        # 4. save output
-        save_audio(output_file, current_audio, sr, subtype=native_subtype)
-        logger.info(f"Successfully saved joined file: {output_file.name}")
-
-        # clear RAM again before validation
-        del current_audio
-
-        # 5. validation checks
-        all_passed, val_summary = validate_stitched_output(files, output_file, overlaps_history, sr)
-
-        # quarantine failed joins with a rename
-        if not all_passed:
-            failed_path = output_file.with_name(f"{output_file.stem}_QCFAIL{output_file.suffix}")
-            try:
-                output_file.rename(failed_path)
-                logger.warning(f"Renamed failed join to {failed_path.name} for manual review.")
-                output_file = failed_path
-            except OSError as e:
-                logger.error(f"Could not rename failed output to flag it for review: {e}")
-
-        # add seam metrics into audit data
-        for i, (jump, status) in enumerate(val_summary["seam_metrics"]):
-            seam_data_list[i]["jump"] = f"{jump:.4f} ({'Pass' if jump <= 0.40 else 'Warn'})"
-            seam_data_list[i]["status"] = status
-
-        # 6. get finalized output metadata
-        out_sr, out_ch, out_sub, out_dur, out_sz = get_file_metadata(output_file)
-        fmt_label = output_file.suffix.lstrip(".").upper()
-        if fmt_label == "WAV":
-            fmt_label = "WAV (RF64)"
-
-        output_meta = {
-            "filename": output_file.name,
-            "role": role_label,
-            "format": fmt_label,
-            "subtype": out_sub,
-            "sr": f"{out_sr:,} Hz",
-            "ch": str(out_ch),
-            "duration": format_duration_human(out_dur),
-            "size": format_bytes_human(out_sz),
-        }
-
-        # 7. write table to logfile
-        audit_logger = get_file_logger(log_file_path)
-        audit_table_text = generate_audit_table(
-            pkg_title=pkg_dir.name,
-            location=location,
-            log_file_name=log_file_name,
-            source_meta_list=source_meta_list,
-            seam_data_list=seam_data_list,
-            output_meta=output_meta,
-            val_summary=val_summary,
-        )
-        audit_logger.info(audit_table_text)
-        logger.info(f"Audit table logged to: {log_file_path.name}")
-
-        if all_passed:
-            logger.info(f"[PASS] QC validated for {output_file.name}")
-        else:
-            logger.warning(f"[FAIL] QC failed. Output flagged for review: {output_file.name}")
-
-        results.append({"file": output_file.name, "status": "PASS" if all_passed else "FAIL"})
-
-        # 8. json merging
-        if merge_json_enabled:
-            part_jsons = [f.with_suffix(".json") for f in files if f.with_suffix(".json").exists()]
-            if part_jsons:
-                target_json = output_file.with_suffix(".json")
-                if target_json.exists():
-                    logger.info(f"Output JSON already exists: {target_json.name}. Skipping JSON merge.")
-                else:
-                    logger.info(f"Merging {len(part_jsons)} part JSON files -> {target_json.name}")
-                    merge_jsons(part_jsons, joined_media_path=output_file, output_json_path=target_json)
+        except BadInputError as e:
+            logger.error(f"Skipping sequence {output_file.name}: {e}")
+            res = make_result(pkg_dir, output_file, seq_info["location"], seq_info["parts"], "bad_input", str(e))
+        except Exception as e:
+            # keep going with the other sequences; this one is reported as an error
+            logger.exception(f"Unexpected error joining {output_file.name}")
+            res = make_result(
+                pkg_dir, output_file, seq_info["location"], seq_info["parts"], "error", f"{type(e).__name__}: {e}"
+            )
+        report(res)
 
     end_time = datetime.datetime.now()
     elapsed_sec = (end_time - start_time).total_seconds()
 
-    if seam_report_path is not None and pending_seam_rows:
+    if pending_seam_rows:
         for row in pending_seam_rows:
             row["process_time"] = f"{elapsed_sec:.3f}"
             append_seam_report_row(seam_report_path, row)
@@ -1107,8 +1290,20 @@ def process_bag(
     return results
 
 
+def emit_result(res):
+    """Machine-readable result: exactly one JSON line per result on stdout (logs go to stderr)."""
+    print(json.dumps(res), flush=True)
+
+
 def main():
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
     args = parse_args()
+
+    all_results = []
+
+    def report(res):
+        all_results.append(res)
+        emit_result(res)
 
     pkg_paths = []
     dir_pattern = re.compile(r"^\d{6}$")
@@ -1118,9 +1313,11 @@ def main():
             resolved_pkg = pkg.resolve()
             if not resolved_pkg.is_dir():
                 logger.error(f"Package directory not found: {resolved_pkg}")
+                report(make_result(resolved_pkg, None, None, [], "bad_input", "package directory not found"))
                 continue
             if not any(resolved_pkg.iterdir()):
                 logger.warning(f"Skipping empty package directory: {resolved_pkg}")
+                report(make_result(resolved_pkg, None, None, [], "nothing_to_do", "package directory is empty"))
                 continue
             pkg_paths.append(resolved_pkg)
 
@@ -1129,9 +1326,11 @@ def main():
             resolved_dir = d.resolve()
             if not resolved_dir.is_dir():
                 logger.error(f"Directory not found: {resolved_dir}")
+                report(make_result(resolved_dir, None, None, [], "bad_input", "directory not found"))
                 continue
             if not any(resolved_dir.iterdir()):
                 logger.warning(f"Skipping empty directory: {resolved_dir}")
+                report(make_result(resolved_dir, None, None, [], "nothing_to_do", "directory is empty"))
                 continue
 
             if dir_pattern.match(resolved_dir.name):
@@ -1143,13 +1342,10 @@ def main():
                     if sub_d.is_dir() and any(sub_d.iterdir())
                 ]
                 pkg_paths.extend(sub_dirs)
-    else:
-        logger.error("Specify either --package (-p) or --directory (-d).")
-        return
 
     if not pkg_paths:
         logger.warning("No valid packages found.")
-        return
+        return overall_exit_code(all_results)
 
     include_sc = not args.no_servicecopies
     mode_label = "DRY RUN (detection only, no output written)" if args.dry_run else "LIVE"
@@ -1160,29 +1356,37 @@ def main():
     if args.seam_report:
         logger.info(f"Seam-level metrics will be appended to: {args.seam_report}")
 
-    all_results = []
     for pkg_path in pkg_paths:
-        all_results.extend(process_bag(
-            package_path=pkg_path,
-            crossfade_sec=args.crossfade,
-            min_corr=args.min_corr,
-            include_service_copies=include_sc,
-            merge_json_enabled=args.merge_json,
-            match_gain=args.match_gain,
-            dry_run=args.dry_run,
-            seam_report_path=args.seam_report,
-        ) or [])
+        try:
+            process_bag(
+                package_path=pkg_path,
+                crossfade_sec=args.crossfade,
+                min_corr=args.min_corr,
+                include_service_copies=include_sc,
+                merge_json_enabled=args.merge_json,
+                match_gain=args.match_gain,
+                dry_run=args.dry_run,
+                seam_report_path=args.seam_report,
+                on_result=report,
+            )
+        except Exception as e:
+            logger.exception(f"Unexpected error processing package {pkg_path.name}")
+            report(make_result(pkg_path, None, None, [], "error", f"{type(e).__name__}: {e}"))
 
     if args.dry_run:
         logger.info("[DRY RUN] Complete. No output files, audit logs, or JSON merges were written.")
-        return
+        return overall_exit_code(all_results)
 
-    failed = [r["file"] for r in all_results if r["status"] == "FAIL"]
-    passed_count = len(all_results) - len(failed)
-    logger.info(f"Run summary: {passed_count} passed, {len(failed)} failed out of {len(all_results)} sequence(s) joined.")
-    if failed:
-        logger.warning("Failed sequences (flagged with _QCFAIL, needs manual review): " + ", ".join(failed))
+    counts = {}
+    for r in all_results:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    logger.info("Run summary: " + ", ".join(f"{n} {status}" for status, n in sorted(counts.items())))
+    flagged = [Path(r["output"]).name for r in all_results if r["status"] in ("qc_failed", "needs_review")]
+    if flagged:
+        logger.warning("Sequences flagged with _QCFAIL, need manual review: " + ", ".join(flagged))
+
+    return overall_exit_code(all_results)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

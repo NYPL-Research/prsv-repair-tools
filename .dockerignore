@@ -1,0 +1,14 @@
+.git
+.venv
+.nox
+**/__pycache__
+.pytest_cache
+.mypy_cache
+tests
+*.ini
+*.token.file
+.env
+*.wav
+*.flac
+*.mp4
+*.log
