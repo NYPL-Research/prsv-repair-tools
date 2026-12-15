@@ -77,3 +77,37 @@ def test_correct_dbl_bag(bad_package: Path):
                 assert "data/data/" not in str(dir.absolute)
                 if dir.is_dir():
                     assert "data" in str(dir.absolute)
+
+
+def test_fix_package_end_to_end(bad_package: Path):
+    assert cd_bag.fix_package(bad_package)
+
+    assert (bad_package / "data" / "PreservationMasters" / "mym_123456_v01_pm.flac").exists()
+    assert not (bad_package / "data" / "data").exists()
+    assert "data/data/" not in (bad_package / "manifest-md5.txt").read_text()
+    assert not (bad_package / "tagmanifest-md5.txt").exists()
+
+
+def test_metadata_folder_is_not_mistaken_for_data(tmp_path: Path):
+    pkg = tmp_path / "123456"
+    (pkg / "data" / "metadata" / "sub").mkdir(parents=True)
+
+    assert cd_bag.fix_package(pkg)
+    assert (pkg / "data" / "metadata" / "sub").exists()
+
+
+def test_name_clash_leaves_package_untouched(bad_package: Path):
+    (bad_package / "data" / "PreservationMasters").mkdir()
+    manifest_before = (bad_package / "manifest-md5.txt").read_text()
+
+    assert not cd_bag.fix_package(bad_package)
+    assert (bad_package / "data" / "data" / "PreservationMasters").exists()
+    assert (bad_package / "manifest-md5.txt").read_text() == manifest_before
+    assert (bad_package / "tagmanifest-md5.txt").exists()
+
+
+def test_dry_run_changes_nothing(bad_package: Path):
+    before = sorted(bad_package.rglob("*"))
+
+    assert cd_bag.fix_package(bad_package, dry_run=True)
+    assert sorted(bad_package.rglob("*")) == before
