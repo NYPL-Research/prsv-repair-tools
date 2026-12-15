@@ -64,3 +64,36 @@ poetry run <script-name> --help
 
 > [!NOTE]
 > Some scripts require a `credentials.ini` file with Preservica API credentials configured before use.
+
+## Docker
+
+One image holds the whole package; every script listed under `[tool.poetry.scripts]` is on `PATH`, so the first argument picks the tool. Currently only `join_audio` is set up for container and batch use (see below).
+
+```bash
+docker build -t repair-tools:0.1.0 .
+# Mount the storage at /data; give paths inside the container.
+docker run --rm -v /mnt/storage:/data repair-tools:0.1.0 \
+    join_audio -p /data/coll/123456 >> results.jsonl
+```
+
+- The image runs as `nobody:nogroup` (65534:65534) to match the ownership of the NFS share. Override with `--user UID:GID` if needed.
+- `ffmpeg`/`ffprobe` are included for MP4 service copies.
+- No credentials are baked in: `.dockerignore` excludes `*.ini` and token files. Tools that need Preservica credentials are not containerized yet.
+
+### join_audio in batch: exit codes and result lines
+
+`join_audio` prints **one JSON line per sequence on stdout** (package, output, parts, status, seams, QC results). Logs go to stderr. A package with nothing to join gets one `nothing_to_do` line.
+
+| Exit code | Status | Meaning | Action |
+|---|---|---|---|
+| 0 | `joined` / `skipped` / `dry_run` / `nothing_to_do` | Joined, already joined, detection only, or no part files | none |
+| 1 | `error` | Unexpected failure (I/O, disk full, bug) | investigate, retry |
+| 2 | — | Bad command-line arguments | fix the command |
+| 3 | `bad_input` | Package missing; parts missing, non-contiguous, single, unreadable, or sample rate/channel mismatch | fix inputs |
+| 4 | `qc_failed` / `needs_review` | Join failed validation and was saved as `_QCFAIL`, or a `_QCFAIL` from an earlier run awaits review | human review |
+| 143 | — | Stopped by SIGTERM (`docker stop`); partial files cleaned up | retry |
+
+With several sequences, the worst outcome sets the exit code (1, then 4, then 3).
+
+- Joins are written to a hidden `.<name>.partial.<ext>` file and renamed into place only after validation, so an interrupted run never leaves a file that looks finished.
+- A sequence whose joined file (or `_QCFAIL` file) already exists is not re-joined. To retry a `_QCFAIL`, review it and delete it.
