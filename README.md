@@ -80,6 +80,32 @@ docker run --rm -v /mnt/storage:/data repair-tools:0.1.0 \
 - `ffmpeg`/`ffprobe` are included for MP4 service copies.
 - No credentials are baked in: `.dockerignore` excludes `*.ini` and token files. Tools that need Preservica credentials are not containerized yet.
 
+### Running the other tools unattended
+
+None of the tools below wait for input, so they run the same way in a terminal, a script or a container. Each one exits **0** when everything worked (or there was nothing to do), **1** when something failed (details on stderr and in the log), and **2** for bad arguments.
+
+| Tool | Changes files? | Preview / apply |
+|---|---|---|
+| `delete_0byte`, `delete_empty_folders` | deletes | lists by default; `--yes` deletes |
+| `delete_hidden_files` | deletes | deletes; `--dry-run` lists |
+| `flatten_er`, `flatten_media_dir`, `correct_double_bag`, `rename_sc` | moves, renames, deletes | `--dry-run` reports |
+| `move_dd_collection` | moves (rsync) | `--dry-run` reports |
+| `mix_streams`, `transcode_media` | writes media | `mix_streams --dry-run`; both write via `.partial` files |
+| `create_manifest`, `create_bag_structure`, `expand_excelbags`, `directory_indexer` | writes | `expand_excelbags --debug` |
+| `verify_transcode` | only with `--delete-invalid` | |
+| `get_md5`, `check_size`, `search_index` | no | |
+
+- `check_size` also uses **1** for "bags over the limit" and **3** for "some folders could not be read, so sizes may be too low".
+- Files these tools write (media, manifests, JSON, indexes) go to a temp name first and are renamed into place, so an interrupted run never leaves a half-written file at the real name.
+- In the container, give paths under `/data` and pass a writable log folder where a tool keeps logs (`--logpath`, `--log_path`, `--log-dir`); the container user has no home folder.
+
+```bash
+docker run --rm -v /mnt/storage:/data repair-tools:0.1.0 delete_0byte --directory /data/coll          # list
+docker run --rm -v /mnt/storage:/data repair-tools:0.1.0 delete_0byte --directory /data/coll --yes    # delete
+```
+
+Tools that need Preservica or AWS credentials, and the `prsv_webhook` / `prsv_polling` services, are not set up for the container yet.
+
 ### join_audio in batch: exit codes and result lines
 
 `join_audio` prints **one JSON line per sequence on stdout** (package, output, parts, status, seams, QC results). Logs go to stderr. A package with nothing to join gets one `nothing_to_do` line.
