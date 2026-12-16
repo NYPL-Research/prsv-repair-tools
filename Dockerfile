@@ -4,7 +4,7 @@
 
 # ---- build stage: resolve deps from poetry.lock ----
 FROM python:3.12.8-slim-bookworm AS build
-ENV POETRY_VERSION=1.8.5 \
+ENV POETRY_VERSION=2.5.1 \
     POETRY_NO_INTERACTION=1 \
     POETRY_VIRTUALENVS_IN_PROJECT=true
 RUN pip install --no-cache-dir "poetry==$POETRY_VERSION"
@@ -16,9 +16,11 @@ RUN poetry install --only main
 
 # ---- runtime stage ----
 FROM python:3.12.8-slim-bookworm
-# ffmpeg/ffprobe: join_audio reads and writes MP4 service copies through them
+# ffmpeg/ffprobe: join_audio and other media tools read and write through them
+# rsync: move_dd_collection copies bags with it
+# flac: transcode_media encodes WAV to FLAC with the reference encoder
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg rsync flac \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app /app
 ENV PATH="/app/.venv/bin:$PATH" \

@@ -1,15 +1,26 @@
+"""Create, extend or verify a bag's manifest-md5.txt.
+
+Without --verify, files under data/ that are missing from the manifest are
+added (with real MD5s if --md5, otherwise placeholder zeros); existing
+entries are kept. The manifest is written to a temp file and renamed into
+place, and a manifest that exists but can't be read is never overwritten.
+
+Exit codes: 0 done, 1 a bag had errors (unreadable files or manifest,
+missing or corrupted files when verifying), 2 bad arguments.
+"""
 from pathlib import Path
 import argparse
+import os
 import concurrent.futures
 import sys
 import hashlib
 
 def parse_args():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
         "--bagpath",
         type=Path,
-        nargs="*",
+        nargs="+",
         required=True,
         help="Path to the base of the bag where the manifest will be created/verified"
     )
@@ -30,7 +41,19 @@ def _calculate_md5(filepath: Path) -> str:
     with open(filepath, 'rb') as f:
         return hashlib.file_digest(f, 'md5').hexdigest()
 
-def verify_manifest(bag_path: Path):
+def write_manifest(manifest_file: Path, entries: list) -> None:
+    """Writes to a hidden temp file, then renames it over the manifest in one step."""
+    tmp_file = manifest_file.with_name(f".{manifest_file.name}.tmp")
+    try:
+        with open(tmp_file, 'w', encoding='utf-8') as m5f:
+            m5f.writelines(entries)
+        os.replace(tmp_file, manifest_file)
+    finally:
+        tmp_file.unlink(missing_ok=True)
+
+
+def verify_manifest(bag_path: Path) -> int:
+    """Returns the number of errors (missing, corrupted or unreadable files)."""
     if bag_path.name == "data":
         bag_root = bag_path.parent
     else:
@@ -40,7 +63,7 @@ def verify_manifest(bag_path: Path):
 
     if not manifest_file.exists():
         print(f"  ERROR: No manifest found at '{manifest_file}' to verify.", file=sys.stderr)
-        return
+        return 1
 
     print(f"  Verifying manifest at '{manifest_file}'...")
     
@@ -53,11 +76,11 @@ def verify_manifest(bag_path: Path):
                     manifest_entries[parts[1]] = parts[0]
     except Exception as e:
         print(f"    ERROR: Could not read manifest: {e}", file=sys.stderr)
-        return
+        return 1
 
     if not manifest_entries:
         print("    WARNING: Manifest is empty.", file=sys.stderr)
-        return
+        return 0
 
     print(f"    Found {len(manifest_entries)} entries...")
     
@@ -90,22 +113,25 @@ def verify_manifest(bag_path: Path):
                     else:
                         success += 1
                 except (IOError, OSError) as e:
+                    errors += 1
                     if not bag_root.exists():
                         print(f"\n    CRITICAL: Network drive disconnected. ({bag_root})", file=sys.stderr)
                         break
                     else:
                         print(f"    [ERROR] Could not read {rel_path_str}: {e}", file=sys.stderr)
-                        errors += 1
         except KeyboardInterrupt:
             print("\n    WARNING: Verification interrupted by user.")
+            errors += 1
 
     print("-" * 40)
     print(f"  Verification Complete for {bag_root.name}:")
     print(f"  Successfully Verified: {success}")
     print(f"  Errors/Missing: {errors}")
     print("-" * 40)
+    return errors
 
-def create_manifest(bag_path: Path, manifest_paths=None, generate_md5: bool=False):
+def create_manifest(bag_path: Path, manifest_paths=None, generate_md5: bool=False) -> int:
+    """Adds missing files to the manifest; returns the number of errors."""
     if bag_path.name == "data":
         bag_root = bag_path.parent
         data_dir = bag_path
@@ -120,17 +146,22 @@ def create_manifest(bag_path: Path, manifest_paths=None, generate_md5: bool=Fals
 
     existing_entries = []
     already_hashed_paths = set()
-    
+    errors = 0
+
     if manifest_file.exists():
         try:
             with open(manifest_file, 'r', encoding='utf-8') as m5f:
-                existing_entries = m5f.readlines()
+                # normalise line endings so a last line without a newline
+                # isn't glued to the first new entry
+                existing_entries = [line.rstrip("\r\n") + "\n" for line in m5f if line.strip()]
                 for line in existing_entries:
                     parts = line.strip().split("  ") 
                     if len(parts) == 2:
                         already_hashed_paths.add(parts[1])
         except Exception as e:
-            print(f"    ERROR: Could not read existing manifest: {e}", file=sys.stderr)
+            # never rewrite a manifest we couldn't read: its entries would be lost
+            print(f"    ERROR: Could not read existing manifest, leaving it untouched: {e}", file=sys.stderr)
+            return 1
 
     files_to_process = []
     
@@ -159,7 +190,7 @@ def create_manifest(bag_path: Path, manifest_paths=None, generate_md5: bool=Fals
 
     if not files_to_process:
         print(f"    All {len(already_hashed_paths)} files are already hashed in the manifest. Skipping.")
-        return
+        return 0
 
     try:
         # Sort remaining files by size (smallest to largest)
@@ -188,6 +219,7 @@ def create_manifest(bag_path: Path, manifest_paths=None, generate_md5: bool=Fals
                                 new_manifest_entries.append(f"{md5_hash}  {relative_path_str}\n")
                         
                         except (IOError, OSError) as e:
+                            errors += 1
                             # Emergency unmount check
                             if not bag_root.exists():
                                 print(f"\n    CRITICAL: Network drive disconnected. ({bag_root})", file=sys.stderr)
@@ -196,11 +228,14 @@ def create_manifest(bag_path: Path, manifest_paths=None, generate_md5: bool=Fals
                             else:
                                 print(f"    ERROR: Could not read file {filepath}: {e}", file=sys.stderr)
                         except Exception as e:
+                            errors += 1
                             print(f"    ERROR: Exception hashing {filepath}: {e}", file=sys.stderr)
-                
+
                 except KeyboardInterrupt:
+                    errors += 1
                     print("\n    WARNING: Process interrupted manually, saving partial manifest...")
                 except Exception as e:
+                    errors += 1
                     print(f"\n    ERROR: Hashing abruptly stopped: {e}. Saving partial manifest...", file=sys.stderr)
 
         else:
@@ -223,27 +258,33 @@ def create_manifest(bag_path: Path, manifest_paths=None, generate_md5: bool=Fals
                 print(f"    Saving progress locally to: {manifest_file}", file=sys.stderr)
             
             try:
-                with open(manifest_file, 'w', encoding='utf-8') as m5f:
-                    m5f.writelines(all_entries)
-                    print(f"    Manifest successfully updated. Total entries: {len(all_entries)}.")
+                write_manifest(manifest_file, all_entries)
+                print(f"    Manifest successfully updated. Total entries: {len(all_entries)}.")
             except Exception as e:
+                errors += 1
                 print(f"    CRITICAL ERROR: Could not save manifest. {e}", file=sys.stderr)
         else:
             print("    WARNING: No entries to write. Manifest was not created.", file=sys.stderr)
-    
+
     except Exception as e:
+        errors += 1
         print(f"    ERROR: Critical failure during manifest creation: {e}", file=sys.stderr)
 
-def main():
+    return errors
+
+def main() -> int:
     args = parse_args()
 
+    errors = 0
     for bag_path in sorted(args.bagpath):
         if args.verify:
-            verify_manifest(bag_path)
+            errors += verify_manifest(bag_path)
         elif args.md5:
-            create_manifest(bag_path, generate_md5=True)
+            errors += create_manifest(bag_path, generate_md5=True)
         else:
-            create_manifest(bag_path)
+            errors += create_manifest(bag_path)
+
+    return 1 if errors else 0
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

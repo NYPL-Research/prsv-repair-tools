@@ -1,9 +1,20 @@
+"""Expand Excel-described bags: for each ID in the workbooks under --package,
+copy (or --move) its files into expanded_bags/<ID>/data/<folder>/, write a
+sidecar JSON per file, and write manifest-md5.txt.
+
+Files are copied to a hidden temp name and renamed into place, then hashed;
+when the source manifest has a checksum for the file, the copy must match
+it. A package with any failure gets no manifest.
+
+Exit codes: 0 every file expanded, 1 a file or workbook failed, 2 bad arguments.
+"""
 import argparse
 import logging
 import shutil
 import json
 import re
 import os
+import sys
 import concurrent.futures
 # import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -23,7 +34,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 def parse_args() -> argparse.Namespace:
-    parser = Parser()
+    parser = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_package()
     parser.add_argument(
         "--logpath",
@@ -46,7 +57,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Moves files to the new package structure. If omitted, files will be copied safely."
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not args.packages:
+        parser.error("give at least one --package")
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
+    return args
 
 def find_column_by_keywords(df_columns, keywords: list[str]):
     for col in df_columns:
@@ -279,8 +295,13 @@ def generate_sidecar_json(row_data: pd.Series, output_path: Path, filename: str)
         }
     }
 
-    with open(output_path, 'w', encoding='utf-8') as f:
-        json.dump(json_content, f, indent=2)
+    tmp_path = output_path.with_name(f".{output_path.name}.tmp")
+    try:
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(json_content, f, indent=2)
+        os.replace(tmp_path, output_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     logger.info(f"Created JSON: {output_path.name}")
 
 def parse_original_manifest(base_path: Path) -> dict:
@@ -298,8 +319,12 @@ def parse_original_manifest(base_path: Path) -> dict:
 def build_file_index(base_path: Path) -> dict:
     logger.info("Indexing source directories")
     index = {}
+    # skip this tool's own output from earlier runs, and hidden/temp files
+    own_output = {base_path / "expanded_bags", base_path / "debug_jsons"}
     for p in base_path.rglob("*"):
-        if p.is_file() and p.suffix not in ['.xlsx', '.json'] and not p.name.startswith("._") and not p.name.startswith("~$"):
+        if any(parent in own_output for parent in p.parents):
+            continue
+        if p.is_file() and p.suffix not in ['.xlsx', '.json'] and not p.name.startswith(".") and not p.name.startswith("~$"):
             index.setdefault(p.name, []).append(p)
     return index
 
@@ -311,6 +336,24 @@ def query_indexed_files(file_index: dict, search_token: str) -> list[Path]:
         if search_token.lower() in fname.lower() or pattern.search(fname):
             results.extend(paths)
     return results
+
+def place_file(source: Path, target: Path, is_move: bool) -> None:
+    """Copies or moves source to target via a hidden temp name, so target only
+    ever appears complete. (A copy cut short used to stay at the final name,
+    and later runs skipped it as already done.)"""
+    tmp_target = target.with_name(f".{target.name}.partial")
+    try:
+        if is_move:
+            shutil.move(str(source), str(tmp_target))
+        else:
+            shutil.copy2(str(source), str(tmp_target))
+        os.replace(tmp_target, target)
+    finally:
+        if not is_move:
+            tmp_target.unlink(missing_ok=True)
+        elif tmp_target.exists():
+            logger.error(f"Moved file left at {tmp_target}; source {source} no longer exists")
+
 
 def process_single_package(class_id: str, id_rows: pd.DataFrame, base_path: Path, matching_files: list[Path], is_debug: bool, is_move: bool, original_checksums: dict) -> dict:
     stats = {'total': len(matching_files), 'success': 0, 'fail': 0, 'errors': []}
@@ -345,10 +388,7 @@ def process_single_package(class_id: str, id_rows: pd.DataFrame, base_path: Path
             target_dir.mkdir(parents=True, exist_ok=True)
             if not target_file_path.exists():
                 try:
-                    if is_move:
-                        shutil.move(str(file_path), str(target_file_path))
-                    else:
-                        shutil.copy2(str(file_path), str(target_file_path))
+                    place_file(file_path, target_file_path, is_move)
                 except Exception as e:
                     stats['errors'].append(f"Failed to {'move' if is_move else 'copy'} {file_path.name}: {e}")
                     file_success = False
@@ -373,20 +413,28 @@ def process_single_package(class_id: str, id_rows: pd.DataFrame, base_path: Path
 
         if file_success and not is_debug:
             rel_path = target_file_path.relative_to(new_bag_dir)
-            
-            if file_path.name in original_checksums:
-                checksum = original_checksums[file_path.name]
+
+            # hash what actually landed in the bag; never trust the source
+            # manifest's value without checking it against the copy
+            checksum = calculate_md5(target_file_path)
+            expected = original_checksums.get(file_path.name)
+            if not checksum:
+                stats['errors'].append(f"Could not hash {target_file_path}")
+                file_success = False
+            elif expected and checksum.lower() != expected.lower():
+                stats['errors'].append(
+                    f"Checksum mismatch for {target_file_path}: source manifest {expected}, copy {checksum}"
+                )
+                file_success = False
             else:
-                checksum = calculate_md5(target_file_path)
-            
-            if checksum:
                 manifest_entries.append(f"{checksum}  {rel_path}")
-            
+
             json_rel_path = json_filename.relative_to(new_bag_dir)
-            json_checksum = calculate_md5(json_filename)
+            json_checksum = calculate_md5(json_filename) if json_filename.exists() else None
             if json_checksum:
-                 manifest_entries.append(f"{json_checksum}  {json_rel_path}")
-            
+                manifest_entries.append(f"{json_checksum}  {json_rel_path}")
+
+        if file_success:
             stats['success'] += 1
         else:
             stats['fail'] += 1
@@ -403,14 +451,18 @@ def process_single_package(class_id: str, id_rows: pd.DataFrame, base_path: Path
                         pass
 
         if manifest_entries:
+            manifest_path = new_bag_dir / "manifest-md5.txt"
+            tmp_manifest = manifest_path.with_name(f".{manifest_path.name}.tmp")
             try:
-                manifest_path = new_bag_dir / "manifest-md5.txt"
-                with open(manifest_path, 'w', encoding='utf-8') as manifest_file:
-                    for entry in manifest_entries:
+                with open(tmp_manifest, 'w', encoding='utf-8') as manifest_file:
+                    for entry in sorted(manifest_entries, key=lambda e: e.split("  ", 1)[1]):
                         manifest_file.write(f"{entry}\n")
+                os.replace(tmp_manifest, manifest_path)
                 logger.info(f"Manifest created for package: {new_bag_dir.name}")
             except Exception as e:
                 stats['errors'].append(f"Manifest generation failed for {new_bag_dir.name}: {e}")
+            finally:
+                tmp_manifest.unlink(missing_ok=True)
 
     return stats
 
@@ -508,6 +560,21 @@ def process_excel_file(excel_file: Path, base_path: Path, is_debug: bool, file_i
                         'tab': sheet_name
                     }
 
+    # with --move, a file matched by two IDs would be moved by whichever
+    # worker gets there first; refuse those files instead
+    if is_move and consolidated_tasks:
+        claims = {}
+        for class_id, task_data in consolidated_tasks.items():
+            for f in task_data['files']:
+                claims.setdefault(f, []).append(class_id)
+        for f, ids in claims.items():
+            if len(ids) > 1:
+                sheet_stats['errors'].append(f"Not moving {f}: it matches several IDs ({', '.join(sorted(ids))})")
+                sheet_stats['total'] += len(ids)
+                sheet_stats['fail'] += len(ids)
+                for class_id in ids:
+                    consolidated_tasks[class_id]['files'].remove(f)
+
     if consolidated_tasks:
         # logger.info(f"Spawning concurrent thread workers Pool (Max Threads: {max_workers}) for {len(consolidated_tasks)} prioritized unique packages.")
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -525,7 +592,12 @@ def process_excel_file(excel_file: Path, base_path: Path, is_debug: bool, file_i
                 ))
             
             for future in concurrent.futures.as_completed(futures):
-                res = future.result()
+                try:
+                    res = future.result()
+                except Exception as e:
+                    sheet_stats['errors'].append(f"Package failed: {type(e).__name__}: {e}")
+                    sheet_stats['fail'] += 1
+                    continue
                 sheet_stats['total'] += res['total']
                 sheet_stats['success'] += res['success']
                 sheet_stats['fail'] += res['fail']
@@ -533,11 +605,11 @@ def process_excel_file(excel_file: Path, base_path: Path, is_debug: bool, file_i
 
     return sheet_stats
 
-def main():
+def main() -> int:
     args = parse_args()
     overall_stats = {'total': 0, 'success': 0, 'fail': 0, 'errors': []}
     
-    for package in getattr(args, 'packages', []):
+    for package in sorted(args.packages):
         base_path = Path(package)
         if not base_path.exists():
             logger.warning(f"Path does not exist: {base_path}")
@@ -547,7 +619,7 @@ def main():
         file_index = build_file_index(base_path)
         original_checksums = parse_original_manifest(base_path)
 
-        for excel_file in base_path.rglob("*.xlsx"):
+        for excel_file in sorted(base_path.rglob("*.xlsx")):
             if not excel_file.name.startswith("._") and not excel_file.name.startswith("~$"):
                 res = process_excel_file(excel_file, base_path, args.debug, file_index, original_checksums, args.workers, args.move)
                 overall_stats['total'] += res['total']
@@ -567,5 +639,7 @@ def main():
         summary["Status"] = "Completed w/o errors."
     print_standard_summary(title, summary, logger=logger)
 
+    return 1 if overall_stats['errors'] or overall_stats['fail'] else 0
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

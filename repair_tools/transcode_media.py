@@ -1,4 +1,16 @@
+"""Losslessly transcode WAV -> FLAC and MOV -> MKV (FFV1) in EditMasters or
+PreservationMasters, verify with framemd5, then delete the source.
+
+The source's checksum is checked against manifest-md5.txt first. Output is
+written to a hidden .<name>.partial<ext> file and renamed into place only
+after the lossless check passes, so an interrupted run never leaves a file
+that looks finished, and the source is deleted only after that.
+
+Exit codes: 0 every file transcoded (or nothing to do), 1 a file failed,
+2 bad arguments.
+"""
 import argparse
+import signal
 import subprocess
 import logging
 import re
@@ -9,9 +21,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from tqdm import tqdm
 from repair_tools.utils.cli import Parser
-import filecmp
 from repair_tools.utils.file_utils import find_package_files
-import repair_tools.verify_transcode as vt
 
 # logging handler to play nice with tqdm
 class TqdmLoggingHandler(logging.Handler):
@@ -41,7 +51,7 @@ TRANSCODERS = {
         'delete_source': True
     },
     'mov': {
-        'command_base': ['ffmpeg', '-y', '-i'],
+        'command_base': ['ffmpeg', '-nostdin', '-y', '-i'],
         'input_ext': '.mov',
         'output_ext': '.mkv',
         'find_pattern': '*.[mM][oO][vV]',
@@ -115,6 +125,16 @@ def verify_file_checksum(file_path: Path, manifest_data: dict) -> bool: # gemini
         logger.error(f"Error reading file for checksum {file_path.name}: {e}")
         return False
 
+def partial_path_for(output_file: Path) -> Path:
+    """Hidden temp name next to the output; keeps the extension so flac/ffmpeg pick the format."""
+    return output_file.with_name(f".{output_file.stem}.partial{output_file.suffix}")
+
+
+def exit_on_sigterm(signum, frame):
+    # docker stop sends SIGTERM; raising lets the finally blocks remove partial files
+    raise SystemExit(128 + signum)
+
+
 def transcode_single_file(input_file: Path, output_file: Path, config: dict) -> bool:
     command = config['command_base'] + [str(input_file)]
     
@@ -127,7 +147,7 @@ def transcode_single_file(input_file: Path, output_file: Path, config: dict) -> 
         command += [str(output_file)]
     
     try:
-        subprocess.run(command, capture_output=True, text=True, check=True)
+        subprocess.run(command, capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
         
         if config.get('validate_output'):
             if not (output_file.exists() and output_file.stat().st_size > 0):
@@ -138,22 +158,71 @@ def transcode_single_file(input_file: Path, output_file: Path, config: dict) -> 
     except subprocess.CalledProcessError as e:
         logger.error(f"Transcoding failed for {input_file.name}: {e.stderr}")
         return False
+    except OSError as e:
+        logger.error(f"Could not run {command[0]} for {input_file.name}: {e}")
+        return False
+
+def stream_types(file_path: Path) -> set:
+    """Codec types present in the file, e.g. {'audio', 'video'}."""
+    cmd = ['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', str(file_path)]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
+def decoded_audio_md5(file_path: Path) -> str:
+    """MD5 of all decoded audio, as 32-bit PCM so no bits are dropped."""
+    cmd = [
+        'ffmpeg', '-nostdin', '-v', 'error', '-i', str(file_path),
+        '-map', '0:a', '-c:a', 'pcm_s32le', '-f', 'md5', '-',
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
+    return result.stdout.strip()
+
+def video_frame_hashes(file_path: Path) -> list:
+    """Per-frame MD5s of the decoded video streams (no timestamps, which depend on the container)."""
+    cmd = [
+        'ffmpeg', '-nostdin', '-v', 'error', '-i', str(file_path),
+        '-map', '0:v', '-f', 'framemd5', '-',
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
+    return [
+        (line.split(",")[0].strip(), line.rsplit(",", 1)[-1].strip())  # (stream index, frame hash)
+        for line in result.stdout.splitlines()
+        if line and not line.startswith("#")
+    ]
 
 def verify_lossless(input_file: Path, output_file: Path) -> bool:
-    """Verifies lossless integrity between source and output using framemd5."""
+    """Verifies lossless integrity between source and output.
+
+    Audio is compared as one MD5 over the whole decoded stream; video as
+    per-frame MD5s. framemd5 over all streams can't be used for audio:
+    it hashes each packet, and WAV/MOV PCM and FLAC split the same audio
+    into different packet sizes, so it never matches.
+    """
     logger.info(f"Validating lossless integrity for {output_file.name}...")
-    
-    src_fmd5 = vt.generate_framemd5(input_file)
-    dst_fmd5 = vt.generate_framemd5(output_file)
-    
-    is_lossless = False
-    if src_fmd5 and dst_fmd5 and src_fmd5.exists() and dst_fmd5.exists():
-        is_lossless = filecmp.cmp(src_fmd5, dst_fmd5, shallow=False)
-        
-    if src_fmd5 and src_fmd5.exists(): src_fmd5.unlink()
-    if dst_fmd5 and dst_fmd5.exists(): dst_fmd5.unlink()
-    
-    return is_lossless
+
+    # (an optional -map that matches nothing makes ffmpeg fall back to its
+    # default streams, so map only the types each file really has)
+    src_types, dst_types = stream_types(input_file), stream_types(output_file)
+    src_types &= {"audio", "video"}
+    if not src_types:
+        logger.error(f"No audio or video stream in {input_file.name}; can't verify")
+        return False
+    if src_types != dst_types & {"audio", "video"}:
+        logger.error(f"Stream types differ: {input_file.name} {sorted(src_types)} vs {output_file.name} {sorted(dst_types)}")
+        return False
+
+    if "audio" in src_types:
+        src_audio, dst_audio = decoded_audio_md5(input_file), decoded_audio_md5(output_file)
+        if not src_audio or src_audio != dst_audio:
+            logger.error(f"Decoded audio differs: {input_file.name} {src_audio} vs {output_file.name} {dst_audio}")
+            return False
+
+    if "video" in src_types:
+        src_video, dst_video = video_frame_hashes(input_file), video_frame_hashes(output_file)
+        if not src_video or src_video != dst_video:
+            logger.error(f"Video frames differ between {input_file.name} and {output_file.name}")
+            return False
+    return True
 
 def process_file_worker(input_file: Path, config: dict, manifest_data: dict) -> tuple[Path, bool]:
     output_file = input_file.with_suffix(config['output_ext'])
@@ -174,33 +243,34 @@ def process_file_worker(input_file: Path, config: dict, manifest_data: dict) -> 
         logger.error(f"Aborting transcode for {input_file.name} due to checksum failure.")
         return output_file, False
         
-    # transcode
+    # transcode to a partial file; it gets its final name only once verified
     logger.info(f"Transcoding {input_file} to {output_file}")
-    success = transcode_single_file(input_file, output_file, config)
-    
-    if success:
-        if verify_lossless(input_file, output_file):
-            logger.info(f"Lossless verification passed for: {output_file.name}")
-            if config.get('delete_source') and input_file.exists():
-                input_file.unlink()
-                logger.info(f"Deleted source: {input_file.name}")
-        else:
-            logger.error(f"Lossless verification FAILED. Streams do not match for: {input_file.name}")
-            if output_file.exists():
-                output_file.unlink()
-                logger.info(f"Deleted failed transcoded output: {output_file.name}")
-            success = False
-    else:
-        logger.error(f"Failed to transcode: {input_file.name}")
-        if output_file.exists():
-            output_file.unlink()
-            
-    return output_file, success
+    partial_file = partial_path_for(output_file)
+    try:
+        success = transcode_single_file(input_file, partial_file, config)
+        if not success:
+            logger.error(f"Failed to transcode: {input_file.name}")
+            return output_file, False
 
-def run_transcoding(args: argparse.Namespace, type_filter: str = None) -> None:
+        if not verify_lossless(input_file, partial_file):
+            logger.error(f"Lossless verification FAILED. Streams do not match for: {input_file.name}")
+            return output_file, False
+
+        os.replace(partial_file, output_file)
+        logger.info(f"Lossless verification passed for: {output_file.name}")
+    finally:
+        partial_file.unlink(missing_ok=True)
+
+    if config.get('delete_source') and input_file.exists():
+        input_file.unlink()
+        logger.info(f"Deleted source: {input_file.name}")
+    return output_file, True
+
+def run_transcoding(args: argparse.Namespace, type_filter: str = None) -> int:
+    """Returns an exit code: 0 all transcoded or nothing to do, 1 failures, 2 nothing usable given."""
     if getattr(args, 'packages', None) is None:
         logger.warning("No package or directory provided. Please use --package or --directory.")
-        return
+        return 2
 
     dir_pattern = re.compile(r"^\d{6}$")
     potential_packages = set()
@@ -217,7 +287,7 @@ def run_transcoding(args: argparse.Namespace, type_filter: str = None) -> None:
 
     if not valid_packages:
         logger.warning("No valid package directories (matching 6 digits) found to process.")
-        return
+        return 2
 
     logger.info(f"Found {len(valid_packages)} valid package(s) to process. Scanning for files...")
 
@@ -256,7 +326,7 @@ def run_transcoding(args: argparse.Namespace, type_filter: str = None) -> None:
                 all_tasks.append((f, config, manifest_data))
     if not all_tasks:
         logger.info("No files found to transcode in any of the provided packages.")
-        return
+        return 0
 
     workers = 1 # os.cpu_count() or 4
     logger.info(f"Initiating batch transcoding for {len(all_tasks)} files using {workers} workers.")
@@ -281,8 +351,10 @@ def run_transcoding(args: argparse.Namespace, type_filter: str = None) -> None:
                 pbar.update(1)
 
     logger.info(f"Processing completed: {success_count} successful, {failure_count} failed.")
+    return 1 if failure_count else 0
 
-def main() -> None:
+def main() -> int:
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
     args = parse_args()
     
     type_filter = None
@@ -292,7 +364,7 @@ def main() -> None:
     elif 'mov_to_mkv' in cmd_name:
         type_filter = 'mov'
         
-    run_transcoding(args, type_filter=type_filter)
+    return run_transcoding(args, type_filter=type_filter)
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

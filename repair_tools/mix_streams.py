@@ -1,8 +1,18 @@
+"""Mix multi-stream audio parts (..s01_.., ..s02_..) in PreservationMasters and
+ServiceCopies into one file named without the sNN code.
+
+Each mix is written to a hidden .<name>.partial<ext> file and renamed into
+place only when ffmpeg succeeds, so an interrupted run never leaves a file
+that a re-run would skip as finished.
+
+Exit codes: 0 every mix done or skipped, 1 a mix failed, 2 bad arguments.
+"""
 from repair_tools.utils.format_utils import print_standard_summary
 import os
 import re
 import subprocess
 import argparse
+import signal
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -14,9 +24,10 @@ except ImportError:
     sys.exit(1)
 
 def parse_args():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
-        "--directory", 
+        "--directory",
+        required=True,
         help="The root directory to scan."
     )
     parser.add_argument(
@@ -39,8 +50,8 @@ def parse_args():
 
 def has_video_stream(filepath):
     cmd = [
-        'ffprobe', 
-        '-v', 'error', 
+        'ffprobe',
+        '-v', 'error',
         '-select_streams', 'v:0', 
         '-show_entries', 'stream=codec_type', 
         '-of', 'csv=p=0', 
@@ -78,6 +89,18 @@ def group_files_by_stream(directory, stream_pattern, ignore_extensions):
             
     return groups
 
+def partial_path_for(output_path):
+    """Hidden temp name next to the output; keeps the extension so ffmpeg picks the format."""
+    head, name = os.path.split(output_path)
+    stem, ext = os.path.splitext(name)
+    return os.path.join(head, f".{stem}.partial{ext}")
+
+
+def exit_on_sigterm(signum, frame):
+    # docker stop sends SIGTERM; raising lets the finally block remove the partial file
+    raise SystemExit(128 + signum)
+
+
 def run_ffmpeg_mix(output_path, input_files, logger, dry_run=False):
     input_files.sort()
     num_inputs = len(input_files)
@@ -100,7 +123,8 @@ def run_ffmpeg_mix(output_path, input_files, logger, dry_run=False):
         codec_args = []
 
     # 3. FFMPEG command 
-    cmd = ['ffmpeg', '-y']
+    partial_path = partial_path_for(output_path)
+    cmd = ['ffmpeg', '-nostdin', '-y']
     
     for f in input_files:
         cmd.extend(['-i', f])
@@ -117,7 +141,7 @@ def run_ffmpeg_mix(output_path, input_files, logger, dry_run=False):
     cmd.extend(['-filter_complex', filter_chain])
     cmd.extend(['-map', '[out]'])
     cmd.extend(codec_args)
-    cmd.append(output_path)
+    cmd.append(partial_path)
     
     logger.info(f"Mixing {num_inputs} streams -> {os.path.basename(output_path)}")
 
@@ -125,15 +149,20 @@ def run_ffmpeg_mix(output_path, input_files, logger, dry_run=False):
         logger.info(f"[DRY RUN] Command: {' '.join(cmd)}")
     else:
         try:
-            subprocess.run(cmd, check=True, stderr=subprocess.PIPE)
+            subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            os.replace(partial_path, output_path)
             logger.info(f"[SUCCESS] Created {output_path}")
         except subprocess.CalledProcessError as e:
-            error_msg = e.stderr.decode('utf-8')
+            error_msg = e.stderr.decode('utf-8', errors='replace')
             logger.error(f"FFmpeg failed for {output_path}")
             logger.error(f"FFmpeg Error Output: {error_msg}")
             raise RuntimeError("FFmpeg encoding failed") from e
+        finally:
+            if os.path.exists(partial_path):
+                os.remove(partial_path)
 
-def main():
+def main() -> int:
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
     allowed_folders = {'PreservationMasters', 'ServiceCopies'}
     
     stream_pattern = re.compile(r"^(.*)(s\d+)(_.*)$")
@@ -146,9 +175,9 @@ def main():
     
     root_dir = Path(args.directory)
     
-    if not root_dir.exists():
+    if not root_dir.is_dir():
         logger.error(f"Directory {root_dir} does not exist.")
-        sys.exit(1)
+        return 2
 
     logger.info(f"Scanning directory: {root_dir}")
     if args.dry_run:
@@ -170,8 +199,8 @@ def main():
             bag_id = "UNKNOWN_BAG"
             
         grouped_files = group_files_by_stream(current_root, stream_pattern, ignore_extensions)
-        
-        for output_filename, input_paths in grouped_files.items():
+
+        for output_filename, input_paths in sorted(grouped_files.items()):
             if len(input_paths) > 1:
                 # Mark this package as "encountered/processed"
                 processed_packages.add(bag_id)
@@ -200,5 +229,7 @@ def main():
         summary["Failed Packages"] = sorted(list(failed_package_ids))
     print_standard_summary("Summary", summary, logger=logger)
 
+    return 1 if failed_package_ids else 0
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

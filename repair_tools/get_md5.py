@@ -25,7 +25,8 @@ def calculate_md5(file_path: Path, block_size: int = 65536) -> str:
     return md5.hexdigest()
 
 
-def main():
+def main() -> int:
+    # Exit codes: 0 every file hashed, 1 a file could not be read, 2 bad arguments.
     parser = Parser(description='Get MD5 checksums for files in PreservationMasters and/or ServiceCopies subfolders.')
     parser.add_package()
     parser.add_packagedirectory()
@@ -46,10 +47,10 @@ def main():
         folders.append('ServiceCopies')
         
     if not getattr(args, 'packages', None):
-        logger.warning("No package or directory provided. Use --package or --directory.")
-        return
+        parser.error("No package or directory provided. Use --package or --directory.")
 
-    for pkg in args.packages:
+    unreadable = 0
+    for pkg in sorted(args.packages):
         logger.info(f"Scanning package: {pkg}")
         files = find_package_files(pkg, folders)
         
@@ -59,13 +60,20 @@ def main():
 
         for f in sorted(files):
             checksum = calculate_md5(f)
-            if checksum:
+            if checksum is None:
+                unreadable += 1
+            else:
                 try:
                     relative_path = f.relative_to(pkg)
                 except ValueError:
                     relative_path = f
                 
-                print(f"{checksum}  {relative_path}")
+                print(f"{checksum}  {relative_path}", flush=True)
+
+    if unreadable:
+        logger.error(f"{unreadable} file(s) could not be read; their checksums are missing")
+        return 1
+    return 0
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

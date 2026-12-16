@@ -422,9 +422,7 @@ dotenv = ["python-dotenv"]
 
 [[package]]
 name = "idna"
-
 version = "3.20"
-
 description = "Internationalized Domain Names in Applications (IDNA)"
 optional = false
 python-versions = ">=3.9"
@@ -1373,4 +1371,4 @@ watchdog = ["watchdog (>=2.3)"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<4.0"
-content-hash = "0491b36159849f90d60adecc8e6f3537aef144270fadcd0a6b9e620bfd111871"
+content-hash = "7891fdb08bcf0cc8b02ea0307ea2d0eb724d3fa025cb2c3103d9583a8a149635"
