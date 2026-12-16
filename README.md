@@ -133,7 +133,7 @@ sudo mkdir -p /var/log/repair-tools/join-audio && sudo chown "$USER" /var/log/re
 scripts/join-audio-batch.sh --mount /mnt/storage --dry-run                # list packages
 scripts/join-audio-batch.sh --mount /mnt/storage --jobs 3                 # run
 scripts/join-audio-batch.sh --mount /mnt/storage --scan coll --merge-json # one subfolder, merge JSON
-scripts/join-audio-batch.sh --mount /mnt/storage --detect-only            # overlaps only, write nothing
+scripts/join-audio-batch.sh --mount /mnt/storage --dry-run           # overlaps only, write nothing
 scripts/join-audio-batch.sh --mount /mnt/storage -- --min-corr 0.8        # pass other join_audio options
 ```
 
